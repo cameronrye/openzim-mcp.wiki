@@ -48,7 +48,7 @@ Unlike basic file readers, OpenZIM MCP provides **intelligent, structured access
 - **Security First**: Comprehensive input validation and path traversal protection
 - **High Performance**: Intelligent caching and optimized ZIM file operations
 - **Smart Retrieval**: Automatic fallback from direct access to search-based retrieval
-- **Well Tested**: 90%+ test coverage with comprehensive test suite
+- **Well Tested**: 80%+ test coverage with comprehensive test suite
 - **Modern Architecture**: Modular design with dependency injection
 - **Type Safe**: Full type annotations throughout the codebase
 - **Configurable**: Flexible configuration with validation
@@ -76,7 +76,7 @@ Unlike basic file readers, OpenZIM MCP provides **intelligent, structured access
 
 ## Project Status
 
-- **Version**: 0.2.0
+- **Version**: 0.8.0
 - **License**: MIT
 - **Python**: 3.12+ (3.13 supported)
 - **Test Coverage**: 90%+
