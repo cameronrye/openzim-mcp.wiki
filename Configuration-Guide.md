@@ -2,11 +2,11 @@
 
 Advanced configuration options and environment variables for OpenZIM MCP.
 
-## 📋 Overview
+## Overview
 
 OpenZIM MCP supports extensive configuration through environment variables, allowing you to customize behavior for different deployment scenarios.
 
-## 🔧 Configuration Methods
+## Configuration Methods
 
 ### Environment Variables
 
@@ -21,7 +21,23 @@ export OPENZIM_MCP_CACHE__MAX_SIZE=200
 
 Configuration file support is planned for future releases.
 
-## 📊 Cache Configuration
+## Tool Mode Configuration
+
+OpenZIM MCP supports two operational modes:
+
+```bash
+# Tool mode (default: simple)
+# Options: simple, advanced
+export OPENZIM_MCP_TOOL_MODE=simple
+```
+
+**Simple Mode (default)**: Provides 1 intelligent tool (`zim_query`) that accepts natural language queries. Best for most LLMs and use cases.
+
+**Advanced Mode**: Exposes all 15 specialized MCP tools for maximum control. Useful when you need fine-grained control over ZIM operations.
+
+See the [Simple Mode Guide](../docs/SIMPLE_MODE_GUIDE.md) for detailed information about the differences between modes.
+
+## Cache Configuration
 
 ### Basic Cache Settings
 
@@ -39,24 +55,27 @@ export OPENZIM_MCP_CACHE__TTL_SECONDS=7200
 ### Cache Performance Tuning
 
 **For Development**:
+
 ```bash
 export OPENZIM_MCP_CACHE__MAX_SIZE=50
 export OPENZIM_MCP_CACHE__TTL_SECONDS=1800  # 30 minutes
 ```
 
 **For Production**:
+
 ```bash
 export OPENZIM_MCP_CACHE__MAX_SIZE=500
 export OPENZIM_MCP_CACHE__TTL_SECONDS=14400  # 4 hours
 ```
 
 **For High-Memory Systems**:
+
 ```bash
 export OPENZIM_MCP_CACHE__MAX_SIZE=1000
 export OPENZIM_MCP_CACHE__TTL_SECONDS=28800  # 8 hours
 ```
 
-## 📄 Content Configuration
+## Content Configuration
 
 ### Content Length Limits
 
@@ -81,7 +100,7 @@ export OPENZIM_MCP_CONTENT__CONVERT_HTML=true
 export OPENZIM_MCP_CONTENT__PRESERVE_FORMATTING=true
 ```
 
-## 📝 Logging Configuration
+## Logging Configuration
 
 ### Log Levels
 
@@ -112,7 +131,7 @@ export OPENZIM_MCP_LOGGING__JSON=true
 export OPENZIM_MCP_LOGGING__FORMAT="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 ```
 
-## 🖥️ Server Configuration
+## Server Configuration
 
 ### Server Identity
 
@@ -137,7 +156,7 @@ export OPENZIM_MCP_SERVER__REQUEST_TIMEOUT=60
 export OPENZIM_MCP_SERVER__MAX_CONCURRENT=20
 ```
 
-## 🔒 Security Configuration
+## Security Configuration
 
 ### Path Security
 
@@ -162,7 +181,7 @@ export OPENZIM_MCP_SECURITY__MAX_QUERY_LENGTH=2000
 export OPENZIM_MCP_SECURITY__SANITIZE_INPUT=true
 ```
 
-## 🔄 Instance Management
+## Instance Management
 
 ### Multi-Instance Settings
 
@@ -176,12 +195,112 @@ export OPENZIM_MCP_INSTANCE__TRACKING_DIR="/var/lib/openzim_mcp"
 # Conflict detection sensitivity (default: strict)
 # Options: strict, moderate, relaxed
 export OPENZIM_MCP_INSTANCE__CONFLICT_DETECTION=moderate
+
+# Heartbeat interval in seconds (default: 60)
+export OPENZIM_MCP_INSTANCE__HEARTBEAT_INTERVAL=30
+
+# Instance cleanup interval in seconds (default: 300)
+export OPENZIM_MCP_INSTANCE__CLEANUP_INTERVAL=600
+
+# Maximum stale instance age in seconds (default: 3600)
+export OPENZIM_MCP_INSTANCE__MAX_STALE_AGE=7200
 ```
 
-## 📊 Complete Configuration Reference
+### Instance Tracking Profiles
+
+**Production Environment**:
+
+```bash
+export OPENZIM_MCP_INSTANCE__TRACKING_ENABLED=true
+export OPENZIM_MCP_INSTANCE__CONFLICT_DETECTION=strict
+export OPENZIM_MCP_INSTANCE__HEARTBEAT_INTERVAL=60
+export OPENZIM_MCP_INSTANCE__CLEANUP_INTERVAL=300
+```
+
+**Development Environment**:
+
+```bash
+export OPENZIM_MCP_INSTANCE__TRACKING_ENABLED=true
+export OPENZIM_MCP_INSTANCE__CONFLICT_DETECTION=relaxed
+export OPENZIM_MCP_INSTANCE__HEARTBEAT_INTERVAL=120
+export OPENZIM_MCP_INSTANCE__CLEANUP_INTERVAL=600
+```
+
+**High-Availability Environment**:
+
+```bash
+export OPENZIM_MCP_INSTANCE__TRACKING_ENABLED=true
+export OPENZIM_MCP_INSTANCE__CONFLICT_DETECTION=strict
+export OPENZIM_MCP_INSTANCE__HEARTBEAT_INTERVAL=30
+export OPENZIM_MCP_INSTANCE__CLEANUP_INTERVAL=120
+export OPENZIM_MCP_INSTANCE__MAX_STALE_AGE=1800
+```
+
+## Smart Retrieval Configuration
+
+### Smart Retrieval Settings
+
+```bash
+# Enable/disable smart retrieval (default: true)
+export OPENZIM_MCP_SMART_RETRIEVAL__ENABLED=true
+
+# Path mapping cache size (default: 1000)
+export OPENZIM_MCP_SMART_RETRIEVAL__CACHE_SIZE=2000
+
+# Cache TTL in seconds (default: 3600)
+export OPENZIM_MCP_SMART_RETRIEVAL__CACHE_TTL=7200
+
+# Fallback search limit (default: 10)
+export OPENZIM_MCP_SMART_RETRIEVAL__SEARCH_LIMIT=20
+
+# Minimum confidence threshold (default: 0.7)
+export OPENZIM_MCP_SMART_RETRIEVAL__MIN_CONFIDENCE=0.8
+
+# Enable pattern learning (default: true)
+export OPENZIM_MCP_SMART_RETRIEVAL__PATTERN_LEARNING=true
+
+# Maximum fallback attempts (default: 5)
+export OPENZIM_MCP_SMART_RETRIEVAL__MAX_ATTEMPTS=10
+```
+
+### Smart Retrieval Profiles
+
+**High-Performance Profile**:
+
+```bash
+export OPENZIM_MCP_SMART_RETRIEVAL__CACHE_SIZE=5000
+export OPENZIM_MCP_SMART_RETRIEVAL__CACHE_TTL=14400
+export OPENZIM_MCP_SMART_RETRIEVAL__SEARCH_LIMIT=50
+export OPENZIM_MCP_SMART_RETRIEVAL__MIN_CONFIDENCE=0.6
+export OPENZIM_MCP_SMART_RETRIEVAL__MAX_ATTEMPTS=15
+```
+
+**Memory-Constrained Profile**:
+
+```bash
+export OPENZIM_MCP_SMART_RETRIEVAL__CACHE_SIZE=500
+export OPENZIM_MCP_SMART_RETRIEVAL__CACHE_TTL=1800
+export OPENZIM_MCP_SMART_RETRIEVAL__SEARCH_LIMIT=5
+export OPENZIM_MCP_SMART_RETRIEVAL__MIN_CONFIDENCE=0.8
+export OPENZIM_MCP_SMART_RETRIEVAL__MAX_ATTEMPTS=3
+```
+
+**Development Profile**:
+
+```bash
+export OPENZIM_MCP_SMART_RETRIEVAL__CACHE_SIZE=1000
+export OPENZIM_MCP_SMART_RETRIEVAL__CACHE_TTL=3600
+export OPENZIM_MCP_SMART_RETRIEVAL__SEARCH_LIMIT=15
+export OPENZIM_MCP_SMART_RETRIEVAL__MIN_CONFIDENCE=0.7
+export OPENZIM_MCP_SMART_RETRIEVAL__PATTERN_LEARNING=true
+```
+
+## Complete Configuration Reference
 
 | Setting | Default | Description | Valid Values |
 |---------|---------|-------------|--------------|
+| **Tool Mode** |
+| `TOOL_MODE` | `simple` | Tool operation mode | `simple`, `advanced` |
 | **Cache Settings** |
 | `CACHE__ENABLED` | `true` | Enable caching | `true`, `false` |
 | `CACHE__MAX_SIZE` | `100` | Max cache entries | `1-10000` |
@@ -212,8 +331,19 @@ export OPENZIM_MCP_INSTANCE__CONFLICT_DETECTION=moderate
 | `INSTANCE__TRACKING_ENABLED` | `true` | Instance tracking | `true`, `false` |
 | `INSTANCE__TRACKING_DIR` | `~/.openzim_mcp_instances` | Tracking directory | Any valid path |
 | `INSTANCE__CONFLICT_DETECTION` | `strict` | Conflict detection | `strict`, `moderate`, `relaxed` |
+| `INSTANCE__HEARTBEAT_INTERVAL` | `60` | Heartbeat interval (sec) | `30-300` |
+| `INSTANCE__CLEANUP_INTERVAL` | `300` | Cleanup interval (sec) | `60-3600` |
+| `INSTANCE__MAX_STALE_AGE` | `3600` | Max stale age (sec) | `300-86400` |
+| **Smart Retrieval Settings** |
+| `SMART_RETRIEVAL__ENABLED` | `true` | Enable smart retrieval | `true`, `false` |
+| `SMART_RETRIEVAL__CACHE_SIZE` | `1000` | Path cache size | `100-10000` |
+| `SMART_RETRIEVAL__CACHE_TTL` | `3600` | Cache TTL (sec) | `300-86400` |
+| `SMART_RETRIEVAL__SEARCH_LIMIT` | `10` | Fallback search limit | `1-100` |
+| `SMART_RETRIEVAL__MIN_CONFIDENCE` | `0.7` | Min confidence threshold | `0.1-1.0` |
+| `SMART_RETRIEVAL__PATTERN_LEARNING` | `true` | Enable pattern learning | `true`, `false` |
+| `SMART_RETRIEVAL__MAX_ATTEMPTS` | `5` | Max fallback attempts | `1-20` |
 
-## 🎯 Configuration Profiles
+## Configuration Profiles
 
 ### Development Profile
 
@@ -261,11 +391,12 @@ export OPENZIM_MCP_CONTENT__SNIPPET_LENGTH=500
 export OPENZIM_MCP_SERVER__MAX_CONCURRENT=5
 ```
 
-## 🔧 Configuration Management
+## Configuration Management
 
 ### Setting Configuration
 
 **Linux/macOS**:
+
 ```bash
 # Set in shell profile (.bashrc, .zshrc, etc.)
 echo 'export OPENZIM_MCP_CACHE__MAX_SIZE=200' >> ~/.bashrc
@@ -273,6 +404,7 @@ source ~/.bashrc
 ```
 
 **Windows**:
+
 ```powershell
 # Set environment variable
 $env:OPENZIM_MCP_CACHE__MAX_SIZE = "200"
@@ -286,6 +418,7 @@ $env:OPENZIM_MCP_CACHE__MAX_SIZE = "200"
 Create configuration scripts for different environments:
 
 **config-dev.sh**:
+
 ```bash
 #!/bin/bash
 export OPENZIM_MCP_LOGGING__LEVEL=DEBUG
@@ -294,6 +427,7 @@ export OPENZIM_MCP_CACHE__MAX_SIZE=50
 ```
 
 **config-prod.sh**:
+
 ```bash
 #!/bin/bash
 export OPENZIM_MCP_LOGGING__LEVEL=INFO
@@ -302,12 +436,18 @@ export OPENZIM_MCP_CACHE__MAX_SIZE=500
 ```
 
 Usage:
+
 ```bash
 source config-dev.sh
+
+# Standard installation
+openzim-mcp /path/to/zim/files
+
+# Development installation
 uv run python -m openzim_mcp /path/to/zim/files
 ```
 
-## 📊 Monitoring Configuration
+## Monitoring Configuration
 
 ### Health Check Settings
 
@@ -335,7 +475,7 @@ export OPENZIM_MCP_METRICS__REQUESTS_ENABLED=true
 export OPENZIM_MCP_METRICS__RETENTION_PERIOD=7200
 ```
 
-## 🔍 Configuration Validation
+## Configuration Validation
 
 ### Validate Configuration
 
@@ -347,6 +487,7 @@ Use the server diagnostics to validate your configuration:
 ```
 
 This will check for:
+
 - Invalid configuration values
 - Conflicting settings
 - Performance recommendations
