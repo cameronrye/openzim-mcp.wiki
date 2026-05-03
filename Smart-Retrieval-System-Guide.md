@@ -1,501 +1,152 @@
 # Smart Retrieval System Guide
 
-Comprehensive guide to OpenZIM MCP's intelligent entry retrieval system with automatic fallback and path mapping cache.
+How OpenZIM MCP resolves entry paths when direct access fails — and how to debug it when it doesn't.
 
-## Overview
+> **Source of truth:** [openzim_mcp/zim/content.py](https://github.com/cameronrye/openzim-mcp/blob/main/openzim_mcp/zim/content.py) (`_get_entry_content`) and [openzim_mcp/zim/search.py](https://github.com/cameronrye/openzim-mcp/blob/main/openzim_mcp/zim/search.py) (`_extract_search_terms_from_path`, `_find_entry_by_search`).
 
-The Smart Retrieval System is one of OpenZIM MCP's most powerful features, designed to handle the complexities of ZIM file path encoding automatically. It provides transparent, reliable access to ZIM entries regardless of path format inconsistencies.
+## What it is
 
-## How Smart Retrieval Works
+ZIM entry paths aren't always predictable. Wikipedia's "Photosynthesis" might live at `A/Photosynthesis`, `C/Photosynthesis`, `Photosynthesis`, or under a slug variant. Smart retrieval is the fallback path that turns "I have a guess at the path" into "here's the article" without forcing the LLM to do trial-and-error.
 
-### The Challenge
+It applies to **every entry-resolving tool**, not just `get_zim_entry`:
 
-ZIM files often contain entries with inconsistent path encoding:
+- `get_zim_entry`
+- `get_binary_entry`
+- `get_article_structure`
+- `extract_article_links`
+- `get_table_of_contents`
+- `get_entry_summary`
+- `get_related_articles` (resolves the source entry before extracting links)
 
-- Spaces vs underscores: `"Test Article"` vs `"Test_Article"`
-- URL encoding: `"Café"` vs `"Caf%C3%A9"`
-- Case variations: `"DNA"` vs `"dna"`
-- Special characters: `"C++"` vs `"C%2B%2B"`
+These all share `_resolve_entry_with_fallback` in `zim/structure.py`.
 
-### The Solution
+## How it works
 
-Smart Retrieval uses a multi-stage approach:
-
-```
-1. Direct Access Attempt
-   ↓ (if fails)
-2. Search-Based Fallback
-   ↓
-3. Path Mapping Cache
-   ↓
-4. Multiple Search Strategies
-   ↓
-5. Best Match Selection
-   ↓
-6. Cache Update
-   ↓
-7. Content Retrieval
-```
-
-## Retrieval Process
-
-### Stage 1: Direct Access
-
-First, the system attempts direct access using the provided path:
-
-```python
-# Example: User requests "A/Test Article"
-try:
-    entry = zim_file.get_entry_by_path("A/Test Article")
-    return entry.content
-except EntryNotFound:
-    # Proceed to fallback
-    pass
-```
-
-### Stage 2: Path Mapping Cache Check
-
-Check if we've seen this path before:
-
-```python
-# Check cache for known mapping
-cached_path = path_cache.get("A/Test Article")
-if cached_path:
-    return zim_file.get_entry_by_path(cached_path)
-```
-
-### Stage 3: Search-Based Fallback
-
-If direct access fails, multiple search strategies are employed:
-
-#### Strategy 1: Exact Title Search
-
-```python
-# Search for exact title match
-results = search_zim_file(query="Test Article", namespace="A")
-```
-
-#### Strategy 2: Normalized Search
-
-```python
-# Try with underscores
-results = search_zim_file(query="Test_Article", namespace="A")
-```
-
-#### Strategy 3: URL Decoded Search
-
-```python
-# Try URL decoding
-results = search_zim_file(query=url_decode("Test%20Article"), namespace="A")
-```
-
-#### Strategy 4: Fuzzy Matching
-
-```python
-# Fuzzy search for close matches
-results = fuzzy_search(query="Test Article", threshold=0.8)
-```
-
-### Stage 4: Best Match Selection
-
-The system evaluates search results using multiple criteria:
-
-```python
-def score_match(result, original_query):
-    score = 0.0
-
-    # Exact title match (highest priority)
-    if result.title.lower() == original_query.lower():
-        score += 1.0
-
-    # Path similarity
-    score += path_similarity(result.path, original_query)
-
-    # Namespace match
-    if result.namespace == expected_namespace:
-        score += 0.5
-
-    # Content relevance
-    score += content_relevance(result.snippet, original_query)
-
-    return score
-```
-
-### Stage 5: Cache Update
-
-Successful mappings are cached for future use:
-
-```python
-# Cache the successful mapping
-path_cache.set(
-    key="A/Test Article",
-    value="A/Test_Article",
-    ttl=3600  # 1 hour
-)
-```
-
-## Path Mapping Cache
-
-### Cache Structure
-
-The path mapping cache stores successful path resolutions:
-
-```json
-{
-  "cache_entries": {
-    "A/Test Article": {
-      "resolved_path": "A/Test_Article",
-      "timestamp": "2025-09-15T10:30:00Z",
-      "hit_count": 15,
-      "confidence": 1.0
-    },
-    "C/Café": {
-      "resolved_path": "C/Caf%C3%A9",
-      "timestamp": "2025-09-15T10:25:00Z",
-      "hit_count": 3,
-      "confidence": 0.95
-    }
-  },
-  "statistics": {
-    "total_entries": 2,
-    "hit_rate": 0.87,
-    "cache_size_mb": 0.5
-  }
-}
-```
-
-### Cache Management
-
-#### Automatic Invalidation
-
-- **TTL-based**: Entries expire after configured time
-- **Size-based**: LRU eviction when cache is full
-- **Confidence-based**: Low-confidence entries expire sooner
-
-#### Cache Optimization
-
-```python
-# High-confidence entries get longer TTL
-if confidence > 0.9:
-    ttl = 7200  # 2 hours
-elif confidence > 0.7:
-    ttl = 3600  # 1 hour
-else:
-    ttl = 1800  # 30 minutes
-```
-
-## Usage Examples
-
-### Basic Usage
-
-The Smart Retrieval System works transparently:
-
-```json
-{
-  "name": "get_zim_entry",
-  "arguments": {
-    "zim_file_path": "/path/to/file.zim",
-    "entry_path": "A/Test Article"
-  }
-}
-```
-
-**Response with Smart Retrieval**:
+The `_get_entry_content` flow is four steps. There is no scoring, no confidence value, no "pattern learning" — just direct → search-derived terms → cache the resolved path.
 
 ```
-# Test Article
+1. Cache check
+   ─────────────
+   Look up `path_mapping:{archive}:{requested_path}` in the global cache.
+   If present, try the cached resolved path directly. If the cached lookup
+   fails (cached path now stale), drop the cache entry and continue.
 
-Requested Path: A/Test Article
-Actual Path: A/Test_Article
+2. Direct access
+   ──────────────
+   Try `archive.get_entry_by_path(requested_path)`. Follow redirect chains
+   up to MAX_REDIRECT_DEPTH (10) — cycles raise OpenZimMcpArchiveError and
+   propagate (we do not search for cycles).
+
+3. Search-derived term retrieval
+   ─────────────────────────────
+   Generate candidate search terms via `_extract_search_terms_from_path`:
+     - the path with the leading namespace stripped (`A/Photosynthesis` → `Photosynthesis`)
+     - the full path string
+     - underscore ↔ space variants
+     - URL-decoded variant
+   Query libzim's Searcher with each term in order. The first result that
+   passes `_is_path_match` wins. (No fuzzy matching, no scoring.)
+
+4. Cache the resolved path
+   ───────────────────────
+   On success, write `cache.set("path_mapping:{archive}:{requested}", resolved)`.
+   The TTL is the global cache TTL — there is no per-entry TTL or
+   confidence-tiered expiration.
+```
+
+The `resolved` path stored in the cache may differ from both the requested path *and* the path that initially matched in step 3, if redirect-following took us further. Subsequent requests for the same `requested_path` skip the redirect chain entirely.
+
+## Cache structure
+
+The smart-retrieval cache shares the global `OpenZimMcpCache` (LRU + TTL). Path-mapping entries use the key prefix `path_mapping:` and store the resolved path string as the value:
+
+```
+key:   "path_mapping:/srv/zim/wikipedia.zim:A/Photosynthesis"
+value: "C/Photosynthesis"
+```
+
+The archive path is part of the key so identical entry names in different ZIM files don't collide. There is no separate `OPENZIM_MCP_SMART_RETRIEVAL__*` config namespace — tune via the global `OPENZIM_MCP_CACHE__*` settings (see [Configuration Guide → Cache](Configuration-Guide#cache)).
+
+## What you see in the response
+
+When direct access succeeds, `get_zim_entry` returns:
+
+```
+Title: Photosynthesis
+Path: C/Photosynthesis
 Type: text/html
-Retrieval Method: smart_fallback
 
 ## Content
-
-This article demonstrates the smart retrieval system...
+...
 ```
 
-### Advanced Scenarios
+When smart-retrieval fallback resolves to a different path, the response shows both:
 
-#### Scenario 1: URL Encoded Paths
+```
+Title: Photosynthesis
+Requested Path: A/Photosynthesis
+Actual Path: C/Photosynthesis
+Type: text/html
 
-```json
-{
-  "name": "get_zim_entry",
-  "arguments": {
-    "entry_path": "C/Caf%C3%A9"
-  }
-}
+## Content
+...
 ```
 
-**Smart Retrieval Process**:
+Use this to check whether your guessed paths are accurate or you're relying on the fallback.
 
-1. Try direct: `C/Caf%C3%A9`
-2. Try decoded: `C/Café`
-3. Cache mapping: `C/Caf%C3%A9` → `C/Café`
+## Errors that bypass fallback
 
-#### Scenario 2: Space vs Underscore
+Some failures are *not* candidates for search-based retrieval — searching would either return the same broken path or a misleading match. These propagate unchanged:
 
-```json
-{
-  "name": "get_zim_entry",
-  "arguments": {
-    "entry_path": "A/Machine Learning"
-  }
-}
+- **Redirect cycles** — `OpenZimMcpArchiveError: Redirect cycle detected`
+- **Redirect chain exceeded `MAX_REDIRECT_DEPTH=10`** — `OpenZimMcpArchiveError: Maximum redirect depth exceeded`
+- **Transient libzim content errors** — these do not poison the cache (failed reads do not write to the path-mapping cache, v1.0 fix)
+
+If you see a redirect-cycle error, the ZIM file's data is broken; smart retrieval cannot fix it.
+
+## Tuning
+
+There are no smart-retrieval-specific knobs. The global cache config governs:
+
+| Setting | Effect on smart retrieval |
+|---------|---------------------------|
+| `OPENZIM_MCP_CACHE__ENABLED=false` | No path-mapping cache; every fallback re-runs the search loop |
+| `OPENZIM_MCP_CACHE__MAX_SIZE` | LRU evicts older mappings when full |
+| `OPENZIM_MCP_CACHE__TTL_SECONDS` | Mapped path expires after TTL; next request re-resolves |
+| `OPENZIM_MCP_CACHE__PERSISTENCE_ENABLED` | Path mappings survive restart when on |
+
+For workloads that hit the same articles repeatedly, increase `MAX_SIZE` and `TTL_SECONDS`. For low-memory deployments, decrease both.
+
+## Diagnostics
+
+There is no `smart_retrieval` block in `get_server_health` — smart-retrieval activity shows up as cache hits/misses in `cache_performance`. To see the actual mapping decisions, run with `OPENZIM_MCP_LOGGING__LEVEL=DEBUG`:
+
+```
+DEBUG  Attempting direct entry access: A/Photosynthesis
+DEBUG  Direct entry access failed for A/Photosynthesis: ...
+INFO   Falling back to search-based retrieval for: A/Photosynthesis
+INFO   Smart retrieval successful: A/Photosynthesis -> C/Photosynthesis
 ```
 
-**Smart Retrieval Process**:
+When something resolves "wrong":
 
-1. Try direct: `A/Machine Learning`
-2. Try with underscores: `A/Machine_Learning`
-3. Cache mapping: `A/Machine Learning` → `A/Machine_Learning`
-
-#### Scenario 3: Case Sensitivity
-
-```json
-{
-  "name": "get_zim_entry",
-  "arguments": {
-    "entry_path": "C/dna"
-  }
-}
-```
-
-**Smart Retrieval Process**:
-
-1. Try direct: `C/dna`
-2. Search with case variations: `DNA`, `Dna`
-3. Cache mapping: `C/dna` → `C/DNA`
-
-## Performance Optimizations
-
-### Cache Hit Rates
-
-Typical cache performance:
-
-- **First access**: 0% hit rate (cache miss)
-- **Subsequent access**: 95%+ hit rate
-- **Similar paths**: 80%+ hit rate (pattern recognition)
-
-### Performance Metrics
-
-```json
-{
-  "smart_retrieval_stats": {
-    "total_requests": 1000,
-    "direct_hits": 650,
-    "cache_hits": 280,
-    "fallback_successes": 65,
-    "failures": 5,
-    "average_resolution_time_ms": 45,
-    "cache_hit_rate": 0.93
-  }
-}
-```
-
-### Optimization Strategies
-
-#### 1. Preload Common Patterns
-
-```python
-# Preload known path mappings
-common_patterns = {
-    " ": "_",           # Space to underscore
-    "%20": "_",         # URL encoded space
-    "%C3%A9": "é",      # URL encoded é
-}
-```
-
-#### 2. Pattern Learning
-
-```python
-# Learn from successful mappings
-def learn_pattern(original, resolved):
-    pattern = extract_pattern(original, resolved)
-    pattern_cache.add(pattern)
-```
-
-#### 3. Batch Processing
-
-```python
-# Process multiple paths efficiently
-def resolve_paths_batch(paths):
-    # Group by pattern
-    # Process in parallel
-    # Update cache in batch
-```
-
-## Configuration
-
-### Smart Retrieval Settings
-
-```bash
-# Enable/disable smart retrieval (default: true)
-export OPENZIM_MCP_SMART_RETRIEVAL__ENABLED=true
-
-# Path cache size (default: 1000)
-export OPENZIM_MCP_SMART_RETRIEVAL__CACHE_SIZE=2000
-
-# Cache TTL in seconds (default: 3600)
-export OPENZIM_MCP_SMART_RETRIEVAL__CACHE_TTL=7200
-
-# Fallback search limit (default: 10)
-export OPENZIM_MCP_SMART_RETRIEVAL__SEARCH_LIMIT=20
-
-# Confidence threshold (default: 0.7)
-export OPENZIM_MCP_SMART_RETRIEVAL__MIN_CONFIDENCE=0.8
-```
-
-### Performance Tuning
-
-#### High-Performance Profile
-
-```bash
-export OPENZIM_MCP_SMART_RETRIEVAL__CACHE_SIZE=5000
-export OPENZIM_MCP_SMART_RETRIEVAL__CACHE_TTL=14400
-export OPENZIM_MCP_SMART_RETRIEVAL__SEARCH_LIMIT=50
-```
-
-#### Memory-Constrained Profile
-
-```bash
-export OPENZIM_MCP_SMART_RETRIEVAL__CACHE_SIZE=500
-export OPENZIM_MCP_SMART_RETRIEVAL__CACHE_TTL=1800
-export OPENZIM_MCP_SMART_RETRIEVAL__SEARCH_LIMIT=5
-```
-
-## Monitoring and Diagnostics
-
-### Health Monitoring
-
-Check smart retrieval performance:
-
-```json
-{
-  "name": "get_server_health"
-}
-```
-
-**Response includes**:
-
-```json
-{
-  "smart_retrieval": {
-    "enabled": true,
-    "cache_size": 1500,
-    "cache_hit_rate": 0.93,
-    "average_resolution_time_ms": 45,
-    "fallback_success_rate": 0.87
-  }
-}
-```
-
-### Performance Analysis
-
-```json
-{
-  "name": "diagnose_server_state"
-}
-```
-
-**Smart Retrieval Diagnostics**:
-
-```json
-{
-  "smart_retrieval_analysis": {
-    "cache_efficiency": "excellent",
-    "fallback_performance": "good",
-    "common_patterns": [
-      "space_to_underscore: 45%",
-      "url_encoding: 25%",
-      "case_variations: 20%"
-    ],
-    "recommendations": [
-      "Cache performance is optimal",
-      "Consider increasing cache size for better hit rates"
-    ]
-  }
-}
-```
+1. Get the right path with `find_entry_by_title(zim_file_path, "Photosynthesis")` — title-indexed lookup, doesn't go through smart retrieval.
+2. Or browse the namespace: `browse_namespace(zim_file_path, "C", limit=20)`.
+3. Restart the server to flush the cache (there's no `cache_clear` tool in v1.0).
 
 ## Troubleshooting
 
-### Common Issues
+| Symptom | Likely cause | Fix |
+|---------|--------------|-----|
+| "Entry not found" after a successful search | the search term derivation didn't match — try `find_entry_by_title` to get the canonical path | use `find_entry_by_title` first, then call entry tools with the resolved path |
+| Stale article body returned | path-mapping cache pointing at old redirect target | restart the server; consider a shorter `OPENZIM_MCP_CACHE__TTL_SECONDS` |
+| Repeated direct-access failures even though the path looks right | namespace mismatch (e.g. modern domain-scheme archive) | use `list_namespaces` to see the real namespace inventory |
+| Redirect-cycle error | the ZIM data is broken; smart retrieval can't fix it | fall back to a different ZIM build, or report to the producer |
+| Slow first-call performance, fast subsequent | cold cache; first call ran the full search-derivation loop | normal — pre-warm by calling key entries on startup if needed |
 
-#### Issue: Low Cache Hit Rate
+## Related
 
-**Symptoms**: Slow response times, frequent fallback searches
-**Causes**:
-
-- Cache size too small
-- TTL too short
-- Highly variable path patterns
-
-**Solutions**:
-
-```bash
-# Increase cache size
-export OPENZIM_MCP_SMART_RETRIEVAL__CACHE_SIZE=3000
-
-# Increase TTL
-export OPENZIM_MCP_SMART_RETRIEVAL__CACHE_TTL=7200
-```
-
-#### Issue: Fallback Failures
-
-**Symptoms**: "Entry not found" errors for existing content
-**Causes**:
-
-- Search limit too low
-- Confidence threshold too high
-- Unusual path encoding
-
-**Solutions**:
-
-```bash
-# Increase search limit
-export OPENZIM_MCP_SMART_RETRIEVAL__SEARCH_LIMIT=30
-
-# Lower confidence threshold
-export OPENZIM_MCP_SMART_RETRIEVAL__MIN_CONFIDENCE=0.6
-```
-
-#### Issue: Slow Resolution Times
-
-**Symptoms**: High average resolution times
-**Causes**:
-
-- Too many fallback searches
-- Large search limits
-- Cache misses
-
-**Solutions**:
-
-1. Monitor cache hit rates
-2. Optimize search strategies
-3. Preload common patterns
-
-### Diagnostic Commands
-
-#### Check Cache Status
-
-```bash
-# View cache statistics
-curl -X POST http://localhost:8000/mcp \
-  -d '{"name": "get_server_health"}' | \
-  jq '.smart_retrieval'
-```
-
-#### Test Path Resolution
-
-```bash
-# Test specific path resolution
-curl -X POST http://localhost:8000/mcp \
-  -d '{"name": "get_zim_entry", "arguments": {"zim_file_path": "/path/to/file.zim", "entry_path": "A/Test Article"}}' | \
-  grep "Retrieval Method"
-```
-
----
-
-**Want to optimize performance?** Check the [Performance Optimization Guide](Performance-Optimization-Guide) for advanced tuning strategies.
+- [API Reference → `get_zim_entry`](API-Reference#get_zim_entry) — the `Requested Path` / `Actual Path` response shape
+- [Configuration Guide → Cache](Configuration-Guide#cache) — the only knobs that affect smart retrieval
+- [Performance Optimization Guide](Performance-Optimization-Guide) — cache tuning patterns
+- [Architecture Overview → ZIM operations](Architecture-Overview#zim-operations-zim-package) — where the smart-retrieval code lives

@@ -1,698 +1,278 @@
 # Performance Optimization Guide
 
-Tips and techniques for optimizing OpenZIM MCP performance in production environments.
+Cache tuning, rate limiting, batching, and request-pattern guidance for OpenZIM MCP.
 
-## Performance Overview
+## Where time goes
 
-OpenZIM MCP is designed for high performance with intelligent caching, optimized ZIM operations, and efficient resource management. This guide helps you maximize performance for your specific use case.
+Most OpenZIM MCP latency comes from one of three places:
 
-## Advanced Performance Monitoring
+1. **libzim cold reads** — first access to an entry pays disk I/O + decompression. Subsequent reads hit page cache (OS) and the in-memory archive cache.
+2. **HTTP round-trips** (when using `--transport http`) — each tool call is a request/response. Batch where possible.
+3. **Search-derived smart-retrieval fallback** — when direct path access fails, the server runs a search loop. Cache hits eliminate this on repeat calls.
 
-### Comprehensive Health Monitoring
+The cache and the batch-retrieval tools are the two biggest tuning levers.
 
-OpenZIM MCP includes enterprise-grade monitoring capabilities:
+## Cache tuning
 
-```json
-{
-  "name": "get_server_health"
-}
+Single LRU+TTL cache shared by all tools and the smart-retrieval path-mapping store.
+
+```bash
+export OPENZIM_MCP_CACHE__ENABLED=true                # default
+export OPENZIM_MCP_CACHE__MAX_SIZE=500                # default 100; up to 10000
+export OPENZIM_MCP_CACHE__TTL_SECONDS=14400           # default 3600; up to 86400
+export OPENZIM_MCP_CACHE__PERSISTENCE_ENABLED=true    # cache survives restarts
 ```
 
-**Detailed Health Response**:
+| Workload | Recommended cache settings |
+|----------|----------------------------|
+| Single-user desktop (Claude Desktop, Inspector) | defaults are fine |
+| Multi-user HTTP service | `MAX_SIZE=500-2000`, `TTL_SECONDS=14400+`, persistence on |
+| Memory-constrained (RPi, small VPS) | `MAX_SIZE=25-50`, `TTL_SECONDS=900-1800` |
+| Volatile content (frequent ZIM swaps) | shorter TTL or rely on subscriptions to invalidate downstream |
+
+Cache stats surface in `get_server_health.cache_performance` (`enabled`, `size`, `max_size`, `ttl_seconds`, `hits`, `misses`, `hit_rate`). There are no `warm_cache`/`cache_stats`/`cache_clear` tools in v1.0 — restart to flush.
+
+**Persistence path:** defaults to `~/.cache/openzim-mcp` (resolved to absolute). For containerized deployments, mount a volume there or override `OPENZIM_MCP_CACHE__PERSISTENCE_PATH`.
+
+## Rate limiting
+
+Token-bucket limiter (atomic global + per-operation acquire). Tune for your client load:
+
+```bash
+export OPENZIM_MCP_RATE_LIMIT__REQUESTS_PER_SECOND=20    # default 10
+export OPENZIM_MCP_RATE_LIMIT__BURST_SIZE=40             # default 20, max 1000
+```
+
+Per-operation costs (defaults from `RATE_LIMIT_COSTS`):
+
+| Operation | Cost |
+|-----------|------|
+| `get_binary_entry` | 3 |
+| `search`, `search_with_filters`, `find_entry_by_title`, `get_related_articles` | 2 |
+| All others (incl. **per-entry** for `get_zim_entries`) | 1 |
+
+A 50-entry batch costs 50 slots, so plan burst size with batch tools in mind. To carve out a different limit for one operation, use the per-operation overrides:
+
+```bash
+export OPENZIM_MCP_RATE_LIMIT__PER_OPERATION_LIMITS='{"search": {"requests_per_second": 4, "burst_size": 8}}'
+```
+
+## Batching
+
+`get_zim_entries` (NEW in v1.0) takes up to 50 entry paths per call:
+
+```python
+# Instead of N round-trips:
+for path in paths:
+    get_zim_entry(zfp, path)
+
+# One round-trip:
+get_zim_entries([{"zim_file_path": zfp, "entry_path": p} for p in paths])
+```
+
+Per-entry success/failure means an LLM can request many candidates without all-or-nothing semantics. Particularly valuable over HTTP transport where round-trip cost dominates.
+
+`search_all` queries every ZIM file in the allowed directories at once and merges the results. Avoids the "which archive holds X?" guessing game and keeps the LLM from chaining N `search_zim_file` calls.
+
+## Search pagination
+
+`search_zim_file` accepts an opaque `cursor` parameter (NEW in v1.0). Pass `next_cursor` from the prior result to resume:
+
+```python
+# Page 1
+result1 = search_zim_file(zfp, "biology", limit=10)
+# Page 2 — no need to restate query
+result2 = search_zim_file(zfp, cursor=json.loads(result1)["next_cursor"])
+```
+
+Cursor pagination is O(returned), not O(offset) — important for very deep pages.
+
+`walk_namespace` uses entry-ID cursor pagination for exhaustive iteration:
+
+```python
+cursor = 0
+while True:
+    page = json.loads(walk_namespace(zfp, "M", cursor=cursor, limit=200))
+    process(page["entries"])
+    if page["done"]:
+        break
+    cursor = page["next_cursor"]
+```
+
+## HTTP transport considerations
+
+If you're running behind `--transport http`:
+
+- **Keep-alive matters.** A reverse proxy or client that closes connections per request burns the TLS handshake every call.
+- **Auth overhead is negligible** — bearer-token comparison is `hmac.compare_digest`.
+- **Health probes** — use `/healthz` for liveness (auth-exempt, returns 200 OK), `/readyz` for readiness (auth-exempt, returns 503 if no allowed dir is readable). Don't probe `/mcp` from your platform's health checker; that requires a token and a JSON-RPC body.
+- **Subscription watcher cost** — `OPENZIM_MCP_WATCH_INTERVAL_SECONDS` (default 5) controls poll cadence. Increase to 30+ if you don't need sub-minute freshness; set `OPENZIM_MCP_SUBSCRIPTIONS_ENABLED=false` to skip watching entirely.
+
+## Monitoring
+
+### Liveness / readiness
+
+```bash
+# Liveness
+curl -f http://localhost:8000/healthz
+# {"status":"ok"}
+
+# Readiness — 200 if at least one allowed dir is readable, 503 otherwise
+curl -f http://localhost:8000/readyz
+# {"status":"ready"}
+```
+
+Both endpoints are auth-exempt and CORS-friendly; safe to wire into Kubernetes probes, systemd `WatchdogSec`, or external uptime checks.
+
+### Health detail
+
+`get_server_health` returns the full status. Real response shape:
 
 ```json
 {
+  "timestamp": "2026-05-02T15:30:00.000000",
   "status": "healthy",
   "server_name": "openzim-mcp",
   "uptime_info": {
-    "process_id": 12345,
-    "started_at": "2025-09-14T10:30:00Z",
-    "uptime_seconds": 3600
+    "process_id": "[REDACTED]",
+    "started_at": "2026-05-02T15:00:00.000000"
+  },
+  "configuration": {
+    "allowed_directories": 1,
+    "cache_enabled": true,
+    "config_hash": "abc12345..."
   },
   "cache_performance": {
     "enabled": true,
-    "size": 150,
-    "max_size": 500,
-    "hit_rate": 0.87,
-    "total_hits": 8700,
-    "total_misses": 1300,
-    "evictions": 25,
-    "memory_usage_mb": 45.2
+    "size": 42,
+    "max_size": 100,
+    "ttl_seconds": 3600,
+    "hits": 1024,
+    "misses": 256,
+    "hit_rate": 0.8
   },
-  "instance_tracking": {
-    "active_instances": 1,
-    "conflicts_detected": 0,
-    "tracking_enabled": true
+  "health_checks": {
+    "directories_accessible": 1,
+    "zim_files_found": 5,
+    "permissions_ok": true
   },
-  "request_metrics": {
-    "total_requests": 10000,
-    "successful_requests": 9950,
-    "failed_requests": 50,
-    "average_response_time_ms": 125,
-    "p95_response_time_ms": 250,
-    "p99_response_time_ms": 500
-  },
-  "smart_retrieval": {
-    "enabled": true,
-    "cache_hit_rate": 0.93,
-    "fallback_success_rate": 0.87,
-    "average_resolution_time_ms": 45
-  }
+  "recommendations": [],
+  "warnings": []
 }
 ```
 
-### Advanced Diagnostics
+`process_id` is always `[REDACTED]`. Path entries inside warnings are also redacted. There are no `instance_tracking`, `request_metrics`, or `smart_retrieval` blocks — those were either removed (instance tracking) or never collected.
 
-```json
-{
-  "name": "diagnose_server_state"
-}
-```
+### Calling `get_server_health` from outside an MCP client
 
-**Performance Analysis Response**:
-
-```json
-{
-  "performance_analysis": {
-    "cache_efficiency": "excellent",
-    "memory_usage": "normal",
-    "response_times": "optimal",
-    "smart_retrieval_performance": "good",
-    "instance_management": "healthy"
-  },
-  "recommendations": [
-    "Cache performance is optimal",
-    "Consider increasing smart retrieval cache size",
-    "Monitor memory usage trends"
-  ],
-  "bottlenecks_detected": [],
-  "optimization_opportunities": [
-    {
-      "area": "cache_tuning",
-      "impact": "medium",
-      "suggestion": "Increase cache TTL for better hit rates"
-    }
-  ]
-}
-```
-
-### Key Performance Indicators (KPIs)
-
-#### Primary Metrics
-
-1. **Cache Hit Rate**: Target >85% for optimal performance
-2. **Smart Retrieval Hit Rate**: Target >90% for path resolution
-3. **Average Response Time**: Target <100ms for search operations
-4. **Memory Efficiency**: Monitor cache memory vs total memory
-5. **Instance Health**: Zero conflicts in production
-
-#### Secondary Metrics
-
-1. **Request Success Rate**: Target >99.5%
-2. **Fallback Success Rate**: Target >85% for smart retrieval
-3. **Concurrent Request Handling**: Monitor queue depth
-4. **ZIM File Access Patterns**: Track I/O efficiency
-5. **Configuration Stability**: Monitor config hash changes
-
-## Cache Optimization
-
-### Cache Configuration
-
-**Development Environment**:
+You can hit the JSON-RPC endpoint directly. Replace `$TOKEN` with `OPENZIM_MCP_AUTH_TOKEN`:
 
 ```bash
-export OPENZIM_MCP_CACHE__MAX_SIZE=50
-export OPENZIM_MCP_CACHE__TTL_SECONDS=1800  # 30 minutes
+curl -sS -X POST http://localhost:8000/mcp \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" \
+    -H "Mcp-Session-Id: my-monitoring-session" \
+    -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_server_health","arguments":{}}}'
 ```
 
-**Production Environment**:
+For platform-level monitoring prefer `/healthz` (no auth, no JSON body, 200/503).
 
-```bash
-export OPENZIM_MCP_CACHE__MAX_SIZE=500
-export OPENZIM_MCP_CACHE__TTL_SECONDS=14400  # 4 hours
+### External monitoring
+
+Wire `/healthz` and `/readyz` into your platform's uptime monitor. For Prometheus-style metrics OpenZIM MCP doesn't ship a metrics endpoint — scrape `/healthz` for liveness or compose `get_server_health.cache_performance` into your own exporter.
+
+## Resource patterns
+
+### Pre-warming on startup
+
+There is no `warm_cache` tool in v1.0. To pre-warm, call the entry tools yourself at startup:
+
+```python
+# Wake the cache for high-value articles
+common = ["A/Photosynthesis", "A/Evolution", "A/Climate_change"]
+get_zim_entries(common, zim_file_path="/srv/zim/wikipedia.zim")
 ```
 
-**High-Memory Systems**:
+### Reducing repeated retrievals
+
+- Use `get_entry_summary` or `get_table_of_contents` first to decide whether to fetch the full body.
+- Use `find_entry_by_title` to resolve titles to canonical paths cheaply, then call entry tools with the resolved path (fewer smart-retrieval roundtrips).
+- For multi-archive lookups, prefer `search_all` over N sequential `search_zim_file` calls.
+
+### Multi-archive perf
+
+`search_all` queries every ZIM file in the allowed directories. Files that can't be searched (corrupt, no full-text index) are skipped without aborting the rest. The merge happens server-side, so the response size scales with `limit_per_file × number_of_archives`.
+
+For very large allowed-dir sets, consider:
+
+- Splitting archives across multiple OpenZIM MCP instances behind a reverse proxy.
+- Reducing `limit_per_file` (default 5).
+
+## Profiles
+
+### Single-user desktop
+
+Defaults (`MAX_SIZE=100`, `TTL=3600`, persistence off). Smart retrieval covers most "I guessed wrong" cases without intervention.
+
+### Production HTTP service
 
 ```bash
+export OPENZIM_MCP_TRANSPORT=http
+export OPENZIM_MCP_HOST=127.0.0.1
+export OPENZIM_MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
+export OPENZIM_MCP_CORS_ORIGINS='["https://app.example.com"]'
+
 export OPENZIM_MCP_CACHE__MAX_SIZE=1000
-export OPENZIM_MCP_CACHE__TTL_SECONDS=28800  # 8 hours
+export OPENZIM_MCP_CACHE__TTL_SECONDS=14400
+export OPENZIM_MCP_CACHE__PERSISTENCE_ENABLED=true
+export OPENZIM_MCP_CONTENT__MAX_CONTENT_LENGTH=200000
+
+export OPENZIM_MCP_RATE_LIMIT__REQUESTS_PER_SECOND=20
+export OPENZIM_MCP_RATE_LIMIT__BURST_SIZE=40
+
+# Subscriptions on, but slower poll for less I/O churn
+export OPENZIM_MCP_WATCH_INTERVAL_SECONDS=15
+
+openzim-mcp /srv/zim
 ```
 
-## Monitoring and Alerting
-
-### Real-Time Monitoring
-
-**Continuous Health Monitoring**:
+### Memory-constrained
 
 ```bash
-#!/bin/bash
-# health_monitor.sh - Continuous health monitoring script
-
-HEALTH_CHECK_INTERVAL=60  # seconds
-LOG_FILE="/var/log/openzim-mcp/health.log"
-
-while true; do
-    TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-
-    # Get health metrics
-    HEALTH_DATA=$(curl -s -X POST http://localhost:8000/mcp \
-        -H "Content-Type: application/json" \
-        -d '{"name": "get_server_health"}')
-
-    # Extract key metrics
-    CACHE_HIT_RATE=$(echo "$HEALTH_DATA" | jq -r '.cache_performance.hit_rate')
-    RESPONSE_TIME=$(echo "$HEALTH_DATA" | jq -r '.request_metrics.average_response_time_ms')
-    MEMORY_USAGE=$(echo "$HEALTH_DATA" | jq -r '.cache_performance.memory_usage_mb')
-
-    # Log metrics
-    echo "$TIMESTAMP,cache_hit_rate:$CACHE_HIT_RATE,response_time:$RESPONSE_TIME,memory_mb:$MEMORY_USAGE" >> "$LOG_FILE"
-
-    # Check thresholds and alert
-    if (( $(echo "$CACHE_HIT_RATE < 0.7" | bc -l) )); then
-        echo "ALERT: Low cache hit rate: $CACHE_HIT_RATE" | logger -t openzim-mcp
-    fi
-
-    if (( $(echo "$RESPONSE_TIME > 200" | bc -l) )); then
-        echo "ALERT: High response time: ${RESPONSE_TIME}ms" | logger -t openzim-mcp
-    fi
-
-    sleep $HEALTH_CHECK_INTERVAL
-done
-```
-
-### Performance Dashboards
-
-**Grafana Dashboard Configuration** (Future):
-
-```json
-{
-  "dashboard": {
-    "title": "OpenZIM MCP Performance",
-    "panels": [
-      {
-        "title": "Cache Hit Rate",
-        "type": "stat",
-        "targets": [
-          {
-            "expr": "openzim_cache_hit_rate",
-            "legendFormat": "Hit Rate"
-          }
-        ]
-      },
-      {
-        "title": "Response Times",
-        "type": "graph",
-        "targets": [
-          {
-            "expr": "openzim_response_time_ms",
-            "legendFormat": "Response Time"
-          }
-        ]
-      },
-      {
-        "title": "Memory Usage",
-        "type": "graph",
-        "targets": [
-          {
-            "expr": "openzim_memory_usage_mb",
-            "legendFormat": "Memory MB"
-          }
-        ]
-      }
-    ]
-  }
-}
-```
-
-### Alerting Rules
-
-**Performance Alert Thresholds**:
-
-```yaml
-# alerts.yml - Performance alerting configuration
-groups:
-  - name: openzim_mcp_performance
-    rules:
-      - alert: LowCacheHitRate
-        expr: openzim_cache_hit_rate < 0.7
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: "OpenZIM MCP cache hit rate is low"
-          description: "Cache hit rate is {{ $value }}, below 70% threshold"
-
-      - alert: HighResponseTime
-        expr: openzim_response_time_ms > 200
-        for: 2m
-        labels:
-          severity: critical
-        annotations:
-          summary: "OpenZIM MCP response time is high"
-          description: "Average response time is {{ $value }}ms"
-
-      - alert: MemoryUsageHigh
-        expr: openzim_memory_usage_mb > 1000
-        for: 10m
-        labels:
-          severity: warning
-        annotations:
-          summary: "OpenZIM MCP memory usage is high"
-          description: "Memory usage is {{ $value }}MB"
-
-      - alert: InstanceConflict
-        expr: openzim_instance_conflicts > 0
-        for: 1m
-        labels:
-          severity: critical
-        annotations:
-          summary: "OpenZIM MCP instance conflicts detected"
-          description: "{{ $value }} instance conflicts detected"
-```
-
-### Cache Strategy Optimization
-
-**For Frequent Searches**:
-
-- Increase cache size
-- Longer TTL for stable content
-- Monitor hit rates regularly
-
-**For Memory-Constrained Systems**:
-
-- Smaller cache size
-- Shorter TTL
-- Focus on most accessed content
-
-### Cache Performance Patterns
-
-```python
-# Good: Reuse common queries
-popular_topics = ["Biology", "Physics", "Chemistry"]
-for topic in popular_topics:
-    # These benefit from caching
-    search_zim_file(zim_path, topic)
-
-# Good: Sequential access for related content
-base_article = get_zim_entry(zim_path, "C/Evolution")
-related_links = extract_article_links(zim_path, "C/Evolution")
-# Related articles likely to be cached
-```
-
-## Search Optimization
-
-### Efficient Search Strategies
-
-**Start Broad, Then Narrow**:
-
-```python
-# 1. Broad search first
-results = search_zim_file(zim_path, "biology", limit=10)
-
-# 2. Filter results programmatically
-filtered = [r for r in results if "molecular" in r.title.lower()]
-
-# 3. Get detailed content only for relevant results
-for result in filtered[:3]:  # Limit to top 3
-    content = get_zim_entry(zim_path, result.path)
-```
-
-**Use Appropriate Limits**:
-
-```python
-# Good: Reasonable limits
-search_zim_file(zim_path, query, limit=10)  # For exploration
-search_zim_file(zim_path, query, limit=5)   # For specific answers
-
-# Avoid: Excessive limits
-search_zim_file(zim_path, query, limit=100) # May cause timeouts
-```
-
-**Leverage Filters**:
-
-```python
-# More efficient than post-processing
-search_with_filters(
-    zim_path,
-    query="evolution",
-    namespace="C",           # Content only
-    content_type="text/html", # HTML articles only
-    limit=10
-)
-```
-
-### Search Performance Tips
-
-1. **Use Auto-Complete**: Get suggestions before full search
-2. **Cache Popular Queries**: Repeated searches are fast
-3. **Batch Related Searches**: Process similar queries together
-4. **Monitor Search Patterns**: Optimize based on usage
-
-## Content Retrieval Optimization
-
-### Content Length Management
-
-**For Previews**:
-
-```python
-preview = get_zim_entry(
-    zim_path,
-    entry_path,
-    max_content_length=5000  # Quick preview
-)
-```
-
-**For Full Reading**:
-
-```python
-full_content = get_zim_entry(
-    zim_path,
-    entry_path,
-    max_content_length=100000  # Complete article
-)
-```
-
-**For Analysis**:
-
-```python
-# Get structure first, then content
-structure = get_article_structure(zim_path, entry_path)
-if structure.word_count < 10000:  # Only for shorter articles
-    content = get_zim_entry(zim_path, entry_path)
-```
-
-### Progressive Content Loading
-
-```python
-def load_content_progressively(entry_path):
-    # 1. Get structure overview
-    structure = get_article_structure(zim_path, entry_path)
-
-    # 2. Show structure to user
-    present_structure(structure)
-
-    # 3. Load content based on user interest
-    if user_wants_full_content():
-        content = get_zim_entry(zim_path, entry_path)
-    else:
-        # Just show preview
-        preview = get_zim_entry(zim_path, entry_path, max_content_length=2000)
-
-    return content
-```
-
-## ZIM File Optimization
-
-### File Selection
-
-**For Development**:
-
-- Use smaller ZIM files (100-500MB)
-- Wikipedia "Top 100" or "Top 1000" editions
-- Subject-specific collections
-
-**For Production**:
-
-- Choose appropriate content scope
-- Balance file size vs. content coverage
-- Consider multiple specialized ZIM files vs. one large file
-
-### File Organization
-
-```bash
-# Good: Organized by purpose
-~/zim-files/
-├── reference/
-│   ├── wikipedia_en_top_2025.zim
-│   └── wiktionary_en_2025.zim
-├── technical/
-│   ├── stackoverflow_2025.zim
-│   └── documentation_2025.zim
-└── specialized/
-    ├── medical_2025.zim
-    └── legal_2025.zim
-```
-
-### Storage Optimization
-
-1. **SSD Storage**: Faster random access for ZIM files
-2. **Local Storage**: Avoid network-mounted ZIM files
-3. **Sufficient Space**: Ensure adequate free space for operations
-4. **Regular Cleanup**: Remove unused or outdated ZIM files
-
-## System Resource Optimization
-
-### Memory Management
-
-**Monitor Memory Usage**:
-
-```bash
-# Check memory usage
-ps aux | grep openzim_mcp
-top -p $(pgrep -f openzim_mcp)
-```
-
-**Memory Configuration**:
-
-```bash
-# For systems with limited RAM (< 4GB)
 export OPENZIM_MCP_CACHE__MAX_SIZE=25
+export OPENZIM_MCP_CACHE__TTL_SECONDS=900
 export OPENZIM_MCP_CONTENT__MAX_CONTENT_LENGTH=50000
-export OPENZIM_MCP_SERVER__MAX_CONCURRENT=5
-
-# For systems with ample RAM (> 8GB)
-export OPENZIM_MCP_CACHE__MAX_SIZE=1000
-export OPENZIM_MCP_CONTENT__MAX_CONTENT_LENGTH=200000
-export OPENZIM_MCP_SERVER__MAX_CONCURRENT=20
+export OPENZIM_MCP_CONTENT__SNIPPET_LENGTH=500
+export OPENZIM_MCP_WATCH_INTERVAL_SECONDS=30
+export OPENZIM_MCP_SUBSCRIPTIONS_ENABLED=false
+openzim-mcp ~/zim-files
 ```
 
-### CPU Optimization
-
-**Concurrent Operations**:
+### Read-heavy single archive
 
 ```bash
-# Adjust based on CPU cores
-export OPENZIM_MCP_SERVER__MAX_CONCURRENT=10  # For 4-core systems
-export OPENZIM_MCP_SERVER__MAX_CONCURRENT=20  # For 8-core systems
-```
-
-**Request Timeout**:
-
-```bash
-# Balance responsiveness vs. completion
-export OPENZIM_MCP_SERVER__REQUEST_TIMEOUT=30   # Default
-export OPENZIM_MCP_SERVER__REQUEST_TIMEOUT=60   # For complex operations
-export OPENZIM_MCP_SERVER__REQUEST_TIMEOUT=120  # For large content
-```
-
-## Multi-Instance Optimization
-
-### Instance Management
-
-**Avoid Conflicts**:
-
-- Use consistent configuration across instances
-- Monitor for configuration mismatches
-- Regular conflict resolution
-
-**Load Distribution**:
-
-- Different ZIM files per instance
-- Specialized instances for different content types
-- Geographic distribution for global access
-
-### Conflict Resolution
-
-```bash
-# Regular maintenance
-"Resolve server conflicts and clean up stale instances"
-```
-
-## Performance Tuning by Use Case
-
-### Research Applications
-
-```bash
-# Optimize for deep content access
-export OPENZIM_MCP_CACHE__MAX_SIZE=500
-export OPENZIM_MCP_CACHE__TTL_SECONDS=21600  # 6 hours
-export OPENZIM_MCP_CONTENT__MAX_CONTENT_LENGTH=200000
+export OPENZIM_MCP_CACHE__MAX_SIZE=2000
+export OPENZIM_MCP_CACHE__TTL_SECONDS=28800   # 8h
+export OPENZIM_MCP_CACHE__PERSISTENCE_ENABLED=true
 export OPENZIM_MCP_CONTENT__DEFAULT_SEARCH_LIMIT=20
+openzim-mcp /srv/zim
 ```
 
-### Educational Applications
+## Targets
 
-```bash
-# Optimize for broad exploration
-export OPENZIM_MCP_CACHE__MAX_SIZE=300
-export OPENZIM_MCP_CACHE__TTL_SECONDS=7200   # 2 hours
-export OPENZIM_MCP_CONTENT__MAX_CONTENT_LENGTH=100000
-export OPENZIM_MCP_CONTENT__DEFAULT_SEARCH_LIMIT=15
-```
+Indicative latency targets on a modern desktop / midrange VPS, hot cache:
 
-### Quick Reference Applications
+| Operation | Target |
+|-----------|--------|
+| `/healthz` | < 5 ms |
+| Cached `get_zim_entry` | < 50 ms |
+| Cold `get_zim_entry` | < 500 ms |
+| `search_zim_file` (10 hits) | < 200 ms |
+| `search_all` (5 archives) | < 1 s |
+| `get_zim_entries` (50 batch, mixed cache) | < 2 s |
 
-```bash
-# Optimize for fast responses
-export OPENZIM_MCP_CACHE__MAX_SIZE=200
-export OPENZIM_MCP_CACHE__TTL_SECONDS=3600   # 1 hour
-export OPENZIM_MCP_CONTENT__MAX_CONTENT_LENGTH=50000
-export OPENZIM_MCP_CONTENT__DEFAULT_SEARCH_LIMIT=10
-```
-
-### High-Volume Applications
-
-```bash
-# Optimize for throughput
-export OPENZIM_MCP_CACHE__MAX_SIZE=1000
-export OPENZIM_MCP_CACHE__TTL_SECONDS=28800  # 8 hours
-export OPENZIM_MCP_SERVER__MAX_CONCURRENT=30
-export OPENZIM_MCP_SERVER__REQUEST_TIMEOUT=45
-```
-
-## Advanced Optimization Techniques
-
-### Preloading Strategies
-
-```python
-# Preload popular content
-popular_articles = [
-    "C/Biology", "C/Physics", "C/Chemistry",
-    "C/Mathematics", "C/Computer_science"
-]
-
-for article in popular_articles:
-    # Preload into cache
-    get_zim_entry(zim_path, article, max_content_length=10000)
-    get_article_structure(zim_path, article)
-```
-
-### Batch Processing
-
-```python
-# Process related operations together
-def process_topic_batch(topic_list):
-    # Search for all topics first
-    search_results = []
-    for topic in topic_list:
-        results = search_zim_file(zim_path, topic, limit=5)
-        search_results.extend(results)
-
-    # Then get content for all results
-    content_results = []
-    for result in search_results:
-        content = get_zim_entry(zim_path, result.path)
-        content_results.append(content)
-
-    return content_results
-```
-
-### Smart Caching Patterns
-
-```python
-# Cache-friendly access patterns
-def explore_topic_efficiently(main_topic):
-    # 1. Get main article (cached)
-    main_article = get_zim_entry(zim_path, f"C/{main_topic}")
-
-    # 2. Get structure (cached)
-    structure = get_article_structure(zim_path, f"C/{main_topic}")
-
-    # 3. Get related links (cached)
-    links = extract_article_links(zim_path, f"C/{main_topic}")
-
-    # 4. Access related articles (likely cached due to common topics)
-    related_content = []
-    for link in links.internal_links[:5]:  # Top 5 only
-        content = get_zim_entry(zim_path, link.path)
-        related_content.append(content)
-
-    return {
-        "main": main_article,
-        "structure": structure,
-        "related": related_content
-    }
-```
-
-## Performance Benchmarking
-
-### Baseline Measurements
-
-**Measure Current Performance**:
-
-```bash
-# Time operations
-time search_operation
-time content_retrieval
-time structure_analysis
-```
-
-**Monitor Over Time**:
-
-- Track cache hit rates daily
-- Monitor response times
-- Watch memory usage trends
-- Analyze usage patterns
-
-### Performance Targets
-
-| Operation | Target Time | Good Performance | Excellent Performance |
-|-----------|-------------|------------------|----------------------|
-| Search (10 results) | < 2 seconds | < 1 second | < 500ms |
-| Content Retrieval | < 3 seconds | < 1 second | < 500ms |
-| Article Structure | < 1 second | < 500ms | < 200ms |
-| Health Check | < 500ms | < 200ms | < 100ms |
-
-### Optimization Checklist
-
-- [ ] Cache hit rate > 70%
-- [ ] Memory usage stable over time
-- [ ] Response times within targets
-- [ ] No memory leaks detected
-- [ ] Appropriate cache size for workload
-- [ ] Optimal content length limits
-- [ ] Efficient search patterns
-- [ ] Regular conflict resolution
-- [ ] Monitoring in place
-- [ ] Performance baselines established
-
-## Performance Troubleshooting
-
-### Common Performance Issues
-
-**Slow Search Results**:
-
-- Check cache hit rate
-- Reduce search result limits
-- Verify ZIM file integrity
-- Monitor system resources
-
-**High Memory Usage**:
-
-- Reduce cache size
-- Lower content length limits
-- Check for memory leaks
-- Restart server periodically
-
-**Timeouts**:
-
-- Increase request timeout
-- Reduce concurrent operations
-- Check system load
-- Optimize query patterns
-
-### Performance Debugging
-
-```bash
-# Enable debug logging
-export OPENZIM_MCP_LOGGING__LEVEL=DEBUG
-
-# Monitor resource usage
-htop
-iotop
-```
+Cold libzim opens of large archives (multi-GB Wikipedia) can be slow on first use; the archive cache amortizes this.
 
 ---
 
-**Need more help?** Check the [Configuration Guide](Configuration-Guide) for detailed settings and the [Troubleshooting Guide](Troubleshooting-Guide) for common issues.
+**Configuration reference?** [Configuration Guide](Configuration-Guide). **Smart retrieval details?** [Smart Retrieval System Guide](Smart-Retrieval-System-Guide). **Architecture?** [Architecture Overview](Architecture-Overview).

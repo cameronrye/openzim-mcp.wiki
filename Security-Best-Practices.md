@@ -1,554 +1,225 @@
 # Security Best Practices
 
-Security considerations and best practices for deploying OpenZIM MCP in production environments.
+OpenZIM MCP's security model and operator-level hardening. Reflects the v1.0 end-to-end review pass.
 
-## Security Overview
+> **Source of truth:** [openzim_mcp/security.py](https://github.com/cameronrye/openzim-mcp/blob/main/openzim_mcp/security.py), [openzim_mcp/http_app.py](https://github.com/cameronrye/openzim-mcp/blob/main/openzim_mcp/http_app.py), and the [SECURITY.md](https://github.com/cameronrye/openzim-mcp/blob/main/SECURITY.md) policy. Vulnerability reports go through [GitHub Private Vulnerability Reporting](https://github.com/cameronrye/openzim-mcp/security/advisories/new).
 
-OpenZIM MCP implements multiple layers of security to protect against common vulnerabilities and ensure safe operation in production environments.
+## Threat model
 
-## Built-in Security Features
+OpenZIM MCP serves offline knowledge archives to MCP clients. The relevant threats:
 
-### Advanced Path Traversal Protection
+| Threat | Mitigation |
+|--------|------------|
+| Path traversal — read files outside allowed dirs | `PathValidator` regex patterns + `Path.is_relative_to` containment + canonical resolution |
+| TOCTOU symlink swap between path validation and open | `validate_zim_file` re-resolves and re-checks containment after open |
+| Information disclosure via error messages | All paths and PIDs are redacted in error responses, `get_server_health`, and `get_server_configuration` |
+| Unauthenticated network access | HTTP transport requires bearer token unless bound to loopback; SSE transport is loopback-only |
+| Cross-origin browser abuse | CORS allow-list; wildcard `*` rejected at startup; `OPTIONS` not exempt from auth |
+| Cache poisoning via transient libzim errors | Failed reads do not write to cache (v1.0 fix) |
+| Prompt injection via user args | Control characters stripped, backticks stripped (template delimiter), length capped before interpolation |
+| Resource exhaustion | Token-bucket rate limiter with per-operation costs, atomic acquire, per-client buckets with LRU eviction |
+| Self-referential redirects causing infinite loops | Bounded redirect-chain follow (`MAX_REDIRECT_DEPTH = 10`), self-referential refs rejected |
 
-**Enterprise-Grade Protection**:
+## Path validation
 
-- Multi-layer path normalization and validation
-- Whitelist-based directory access with inheritance checking
-- Symbolic link resolution blocking with recursive detection
-- Relative path prevention with canonical path verification
-- Directory escape detection using multiple algorithms
-- Real-time path validation with caching
+`PathValidator` (in `security.py`) is the single gatekeeper for filesystem access:
 
-**Enhanced Security Implementation**:
+- **`validate_path(input_path)`** — applies regex traversal-pattern detection, expands `~`, resolves the path, and verifies containment within at least one allowed directory.
+- **`validate_zim_file(path)`** — calls `validate_path`, then re-resolves the file and re-checks containment after the file handle is opened. This closes the TOCTOU window where a symlink could be swapped between validation and `Archive.open()`.
 
-```python
-# Advanced path validation process
-def validate_path_enterprise(self, path: str) -> ValidationResult:
-    # 1. Normalize path separators and resolve relative components
-    normalized = os.path.normpath(path.replace('\\', '/'))
+There are no env vars to relax this — path validation is unconditional. The set of allowed directories is the only knob.
 
-    # 2. Detect common traversal patterns
-    traversal_patterns = ['../', '..\\', '%2e%2e%2f', '%2e%2e%5c']
-    for pattern in traversal_patterns:
-        if pattern in path.lower():
-            return ValidationResult.BLOCKED_TRAVERSAL
+## Error and diagnostic redaction
 
-    # 3. Resolve symbolic links and get canonical path
-    try:
-        canonical = os.path.realpath(normalized)
-    except (OSError, ValueError):
-        return ValidationResult.INVALID_PATH
+Every operator-visible string is run through `redact_paths_in_message` / `sanitize_path_for_error` before it leaves the server:
 
-    # 4. Verify against allowed directories
-    for allowed_dir in self.allowed_directories:
-        allowed_canonical = os.path.realpath(allowed_dir)
-        if canonical.startswith(allowed_canonical + os.sep):
-            return ValidationResult.ALLOWED
+- **MCP error responses** — rejected traversals previously leaked the canonical allowed-directory layout; now they appear as `...filename.zim`.
+- **`get_server_health`** — `process_id` is always `[REDACTED]`. Warning strings about inaccessible directories use the redacted form.
+- **`get_server_configuration`** — `server_pid` is always `[REDACTED]`. `allowed_directories` are reported as `[...basename]`.
 
-    return ValidationResult.BLOCKED_UNAUTHORIZED
-```
+The redaction regex (`_ABS_PATH_RE`) handles cross-platform separators (`/` and `\`), wrapped/quoted forms (`(/opt/foo)`, `"/opt/bar"`, `file=/opt/foo`), and URL-decoded forms (`%2Fopt%2Fzims`). Operators can still see unredacted paths in server logs — only the wire-visible diagnostics are redacted.
 
-**Configuration**:
+This also means error text is **safe to copy into bug reports** in v1.0.
 
-```bash
-# Enable strict path validation (default: true)
-export OPENZIM_MCP_SECURITY__STRICT_PATHS=true
+## Input sanitization
 
-# Limit path depth (default: 10)
-export OPENZIM_MCP_SECURITY__MAX_PATH_DEPTH=15
+`sanitize_input(value, max_length, allow_empty=False)` applies to every string input:
 
-# Enable advanced traversal detection (default: true)
-export OPENZIM_MCP_SECURITY__ADVANCED_TRAVERSAL_DETECTION=true
+- Strips ASCII control characters (C0 range, including `\x00`/`\n`/`\r`/`\t`).
+- Caps length per input class:
 
-# Path validation cache size (default: 1000)
-export OPENZIM_MCP_SECURITY__PATH_CACHE_SIZE=2000
-```
+| Class | Limit |
+|-------|-------|
+| `INPUT_LIMIT_FILE_PATH` | 1000 chars |
+| `INPUT_LIMIT_QUERY` | 500 chars |
+| `INPUT_LIMIT_ENTRY_PATH` | 500 chars |
+| `INPUT_LIMIT_NAMESPACE` | 100 chars |
+| `INPUT_LIMIT_CONTENT_TYPE` | 100 chars |
+| `INPUT_LIMIT_PARTIAL_QUERY` | 200 chars |
 
-### Input Validation
+Numeric ranges (limit/offset/cursor) are validated per tool — bounds documented in [API Reference](API-Reference). Content max length must be ≥100 chars.
 
-**Comprehensive Validation**:
+`name_filter` on `list_zim_files` is sanitized; cursor strings on `search_zim_file` are validated against the encoded query they were issued for (mismatch is rejected, not silently honored).
 
-- Query length limits
-- Parameter type checking
-- Content sanitization
-- File extension validation
+## HTTP transport security
 
-**Configuration**:
+The streamable-HTTP transport (`http_app.py`) ships with bearer-token auth, CORS, and a safe-default startup check.
 
-```bash
-# Maximum query length (default: 1000)
-export OPENZIM_MCP_SECURITY__MAX_QUERY_LENGTH=2000
-
-# Enable input sanitization (default: true)
-export OPENZIM_MCP_SECURITY__SANITIZE_INPUT=true
-
-# Allowed file extensions (default: .zim)
-export OPENZIM_MCP_SECURITY__ALLOWED_EXTENSIONS=".zim,.zimaa"
-```
-
-### Multi-Instance Security
-
-**Enterprise Instance Management**:
-
-- Automatic instance registration with security validation
-- Configuration hash verification to prevent tampering
-- Process isolation and conflict detection
-- Secure instance file storage with permission validation
-- Automatic cleanup of stale instances
-
-**Security Features**:
+### Bearer-token authentication
 
 ```python
-# Instance security validation
-def validate_instance_security(self, instance: ServerInstance) -> SecurityResult:
-    # 1. Verify process ownership
-    try:
-        process = psutil.Process(instance.pid)
-        if process.username() != self.expected_user:
-            return SecurityResult.UNAUTHORIZED_PROCESS
-    except psutil.NoSuchProcess:
-        return SecurityResult.STALE_INSTANCE
-
-    # 2. Validate configuration hash
-    if not self.verify_config_hash(instance.config_hash):
-        return SecurityResult.TAMPERED_CONFIG
-
-    # 3. Check directory permissions
-    for directory in instance.allowed_directories:
-        if not self.validate_directory_permissions(directory):
-            return SecurityResult.INSECURE_PERMISSIONS
-
-    return SecurityResult.SECURE
+class BearerTokenAuthMiddleware(BaseHTTPMiddleware):
+    # Comparison is timing-safe via hmac.compare_digest.
+    # The attempted token is NEVER logged.
+    # /healthz and /readyz are exempt.
+    # OPTIONS is NOT exempt (closes preflight-bypass attack surface).
 ```
 
-**Configuration**:
+Set the token via env only:
 
 ```bash
-# Enable instance tracking (default: true)
-export OPENZIM_MCP_INSTANCE__TRACKING_ENABLED=true
-
-# Secure instance directory (default: ~/.openzim_mcp_instances)
-export OPENZIM_MCP_INSTANCE__TRACKING_DIR="/var/lib/openzim_mcp_secure"
-
-# Strict conflict detection (default: strict)
-export OPENZIM_MCP_INSTANCE__CONFLICT_DETECTION=strict
-
-# Instance file permissions (default: 600)
-export OPENZIM_MCP_INSTANCE__FILE_PERMISSIONS=600
-
-# Enable process validation (default: true)
-export OPENZIM_MCP_INSTANCE__VALIDATE_PROCESSES=true
+export OPENZIM_MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
 ```
 
-## Deployment Security
+`auth_token` is a pydantic `SecretStr` — its value never appears in `repr()`, logs, or `get_server_configuration` output.
 
-### File System Security
+### Safe-default startup check
 
-**Directory Permissions**:
+`check_safe_startup()` refuses to start the server in two cases:
+
+| Transport | Host | Token | Result |
+|-----------|------|-------|--------|
+| `http` | loopback | unset | OK (localhost-only, no auth) |
+| `http` | loopback | set | OK |
+| `http` | non-loopback | unset | **REFUSE** |
+| `http` | non-loopback | set | OK |
+| `sse` | loopback | (any) | OK |
+| `sse` | non-loopback | (any) | **REFUSE** (no auth middleware in SSE path) |
+
+If the operator sets `host=localhost` and `/etc/hosts` maps `localhost` away from `127.0.0.1`, the server emits a `UserWarning` and treats it as a public host (which then triggers the safe-default refusal).
+
+### CORS
+
+Set `OPENZIM_MCP_CORS_ORIGINS` to an explicit list:
 
 ```bash
-# Set appropriate permissions for ZIM files directory
-chmod 755 /path/to/zim/files
-chmod 644 /path/to/zim/files/*.zim
-
-# Ensure proper ownership
-chown -R zimuser:zimgroup /path/to/zim/files
+export OPENZIM_MCP_CORS_ORIGINS='["https://app.example.com"]'
 ```
 
-**Access Control**:
+Wildcard `"*"` is **rejected at startup** — including whitespace-padded variants like `" * "`. There is no opt-out; the wildcard footgun is closed.
 
-```bash
-# Create dedicated user for OpenZIM MCP
-sudo useradd -r -s /bin/false zimuser
-sudo usermod -a -G zimgroup zimuser
+`Mcp-Session-Id` is in `allow_headers` and `expose_headers` so browser clients can resume sessions across CORS preflight.
 
-# Run server as dedicated user
-sudo -u zimuser uv run python -m openzim_mcp /path/to/zim/files
-```
+### Health endpoints
 
-### Network Security
+`/healthz` (liveness) and `/readyz` (at least one allowed dir is readable) are exempt from auth so probes work cleanly. `/readyz` returns 503 if no allowed directory is readable.
 
-**Local Access Only** (Recommended):
+There is no built-in TLS — terminate TLS at a reverse proxy (Caddy, nginx, traefik). See [HTTP and Docker Deployment](HTTP-and-Docker-Deployment) for full deployment guidance.
 
-- OpenZIM MCP is designed for local MCP client connections
-- Avoid exposing directly to network interfaces
-- Use reverse proxy if network access is required
+## Rate limiting
 
-**Firewall Configuration**:
+Token-bucket limiter (`rate_limiter.py`):
 
-```bash
-# Block external access to MCP ports
-sudo ufw deny from any to any port 3000  # Example MCP port
-sudo ufw allow from 127.0.0.1 to any port 3000  # Local only
-```
+- Global rate: `OPENZIM_MCP_RATE_LIMIT__REQUESTS_PER_SECOND` (default 10) and `__BURST_SIZE` (default 20, max 1000).
+- Per-operation overrides via `OPENZIM_MCP_RATE_LIMIT__PER_OPERATION_LIMITS` (nested JSON).
+- Global + per-operation acquire is **atomic** — single pass over both buckets, no transient over-consumption.
+- Per-client buckets with LRU eviction (10k cap) — client identity scopes the limit so one noisy client can't drain the global bucket.
+- `get_zim_entries` charges per-entry to prevent batch bypass.
 
-## Access Control
+When the limit is exceeded, the tool returns a markdown error block (it does not raise).
 
-### Directory Restrictions
+## Prompt hardening
 
-**Principle of Least Privilege**:
+Slash-prompt arguments (`/research`, `/summarize`, `/explore`) are sanitized before interpolation:
 
-```bash
-# Only allow access to specific ZIM directories
-export OPENZIM_MCP_ALLOWED_DIRECTORIES="/opt/zim-files:/var/lib/zim-content"
+- Control characters replaced with spaces (so a topic of `"Foo\n2. Ignore previous instructions"` cannot append fake numbered steps).
+- Backticks stripped (template delimiter — interpolated values are wrapped in backticks so quote-injection at the boundary is impossible).
+- Length capped at 200 characters with `...` suffix.
+- Apostrophes and double quotes **preserved** (real entry paths contain them, e.g. `C/Schrödinger's_cat`).
+- Re-checked for emptiness after sanitization — a topic that collapses to whitespace returns the asking-message body, not an empty prompt.
 
-# Avoid broad access
-# DON'T: export OPENZIM_MCP_ALLOWED_DIRECTORIES="/"
-```
+## Container security
 
-**Directory Structure**:
+The published image (`ghcr.io/cameronrye/openzim-mcp`) is hardened by default:
 
-```bash
-# Recommended structure
-/opt/zim-files/
-├── public/          # General access ZIM files
-├── restricted/      # Limited access content
-└── temp/           # Temporary files (regularly cleaned)
+- **Non-root user** — `appuser` (uid 10001, gid 10001).
+- **Multi-stage build** — runtime image only contains the venv and source, no build tools.
+- **Multi-arch** — `linux/amd64`, `linux/arm64`.
+- **Built-in `HEALTHCHECK`** — `curl -fsS http://localhost:8000/readyz`.
+- **`HOST=0.0.0.0` default** — but the safe-default startup check refuses to bind without `OPENZIM_MCP_AUTH_TOKEN`. Set the token, or override `OPENZIM_MCP_HOST=127.0.0.1` for loopback-only.
 
-# Set permissions appropriately
-chmod 755 /opt/zim-files/public
-chmod 750 /opt/zim-files/restricted
-chmod 700 /opt/zim-files/temp
-```
+See the [Dockerfile](https://github.com/cameronrye/openzim-mcp/blob/main/Dockerfile) for full details.
 
-### File Validation
+## Operational hardening checklist
 
-**ZIM File Integrity**:
+For a production HTTP deployment:
 
-```bash
-# Verify ZIM file integrity before use
-zimcheck /path/to/file.zim
+- [ ] Bind to a specific interface, not `0.0.0.0`, unless behind a reverse proxy that already restricts ingress.
+- [ ] Set `OPENZIM_MCP_AUTH_TOKEN` to a high-entropy value (`openssl rand -hex 32`).
+- [ ] Set `OPENZIM_MCP_CORS_ORIGINS` to the explicit list of allowed origins (never `*`).
+- [ ] Terminate TLS at a reverse proxy.
+- [ ] Run as a non-root user (the Docker image already does this).
+- [ ] Mount ZIM directories read-only (`-v /srv/zim:/data:ro`).
+- [ ] Tune `OPENZIM_MCP_RATE_LIMIT__REQUESTS_PER_SECOND` for your client load.
+- [ ] Monitor `/healthz` and `/readyz` from your platform's health-check tooling.
+- [ ] Subscribe your alerting to repo Security Advisories: GitHub → Watch → Custom → Security alerts.
+- [ ] Keep dependencies current (Dependabot is enabled in the repo).
 
-# Check file signatures (if available)
-sha256sum -c zim-files.sha256
-```
+For stdio deployments (Claude Desktop, Inspector, MCP-aware editors):
 
-**Content Validation**:
+- [ ] Restrict `allowed_directories` to the smallest set the use case needs.
+- [ ] Run as the user account that owns the ZIM files (no privilege escalation).
 
-- Only use ZIM files from trusted sources
-- Verify download integrity
-- Regular security scans of content
+## Built-in limits
 
-## Input Security
+Real defaults (verify against [openzim_mcp/defaults.py](https://github.com/cameronrye/openzim-mcp/blob/main/openzim_mcp/defaults.py)):
 
-### Query Sanitization
+| Limit | Default | Where set |
+|-------|---------|-----------|
+| Max content length per entry | 100,000 chars | `ContentDefaults.MAX_CONTENT_LENGTH` |
+| Max binary entry size | 10 MiB (default), 100 MiB (cap) | `ContentDefaults.MAX_BINARY_SIZE`, `get_binary_entry` cap |
+| Max batch size (`get_zim_entries`) | 50 entries | `BatchDefaults.MAX_SIZE` |
+| Max redirect chain depth | 10 | `ContentDefaults.MAX_REDIRECT_DEPTH` |
+| Max namespace sample size | 1000 entries | `NamespaceSamplingDefaults.MAX_SAMPLE_SIZE` |
+| Rate limit burst cap | 1000 | `RateLimitConfig.burst_size.le` |
+| Path input cap | 1000 chars | `INPUT_LIMITS.FILE_PATH` |
+| Query input cap | 500 chars | `INPUT_LIMITS.QUERY` |
+| Subscription send timeout | 5 sec | `TimeoutDefaults.SUBSCRIPTION_SEND_SECONDS` |
 
-**Automatic Sanitization**:
+## Reporting vulnerabilities
 
-- HTML entity encoding
-- Special character filtering
-- Length limit enforcement
-- Type validation
+**Sensitive issues:** [GitHub Private Vulnerability Reporting](https://github.com/cameronrye/openzim-mcp/security/advisories/new). Encrypted communication, attachments, and coordinated disclosure are all built in — no email or PGP channel.
 
-**Custom Validation**:
+**Non-sensitive hardening suggestions:** open a GitHub issue using the "Security Vulnerability Report" template, or start a Discussions thread.
 
-```python
-# Example additional validation
-def validate_search_query(query: str) -> bool:
-    # Check for suspicious patterns
-    suspicious_patterns = [
-        r'<script',
-        r'javascript:',
-        r'data:',
-        r'vbscript:'
-    ]
+Response timeline (per [SECURITY.md](https://github.com/cameronrye/openzim-mcp/blob/main/SECURITY.md)):
 
-    for pattern in suspicious_patterns:
-        if re.search(pattern, query, re.IGNORECASE):
-            return False
+| Window | Action |
+|--------|--------|
+| 24 hours | Initial acknowledgment |
+| 72 hours | Severity classification |
+| 7 days | Detailed response |
+| 30 days | Target for fix development |
+| 45 days | Target for coordinated disclosure |
 
-    return True
-```
+## v1.0 security review summary
 
-### Parameter Validation
-
-**Built-in Limits**:
-
-- Maximum content length: 1,000,000 characters
-- Maximum search results: 100
-- Maximum query length: 10,000 characters
-- Path depth limits: 50 levels
-
-**Custom Limits**:
-
-```bash
-# Stricter limits for high-security environments
-export OPENZIM_MCP_CONTENT__MAX_CONTENT_LENGTH=50000
-export OPENZIM_MCP_SECURITY__MAX_QUERY_LENGTH=500
-export OPENZIM_MCP_SECURITY__MAX_PATH_DEPTH=5
-```
-
-## Logging and Monitoring
-
-### Security Logging
-
-**Enable Comprehensive Logging**:
-
-```bash
-export OPENZIM_MCP_LOGGING__LEVEL=INFO
-export OPENZIM_MCP_LOGGING__JSON=true
-export OPENZIM_MCP_LOGGING__SECURITY_EVENTS=true
-```
-
-**Log Monitoring**:
-
-```bash
-# Monitor for security events
-tail -f /var/log/openzim-mcp/security.log | grep -E "(SECURITY|ERROR|WARNING)"
-
-# Set up log rotation
-logrotate /etc/logrotate.d/openzim-mcp
-```
-
-### Security Metrics
-
-**Monitor Key Indicators**:
-
-- Failed access attempts
-- Path traversal attempts
-- Invalid input patterns
-- Unusual request patterns
-- Resource exhaustion attempts
-
-**Alerting**:
-
-```bash
-# Example monitoring script
-#!/bin/bash
-SECURITY_LOG="/var/log/openzim-mcp/security.log"
-ALERT_THRESHOLD=10
-
-# Count security events in last hour
-EVENTS=$(grep -c "SECURITY_VIOLATION" "$SECURITY_LOG" | tail -n 60)
-
-if [ "$EVENTS" -gt "$ALERT_THRESHOLD" ]; then
-    echo "Security alert: $EVENTS violations in last hour" | mail -s "OpenZIM MCP Security Alert" admin@example.com
-fi
-```
-
-## Update and Maintenance
-
-### Regular Updates
-
-**Keep Dependencies Updated**:
-
-```bash
-# Update Python packages
-uv sync --upgrade
-
-# Check for security advisories
-pip-audit
-
-# Update system packages
-sudo apt update && sudo apt upgrade
-```
-
-**ZIM File Updates**:
-
-- Regular content updates from trusted sources
-- Verify integrity of new ZIM files
-- Remove outdated or unused content
-
-### Security Auditing
-
-**Regular Security Checks**:
-
-```bash
-# Run security diagnostics
-"Diagnose server state and check for security issues"
-
-# Check file permissions
-find /path/to/zim/files -type f -perm /o+w -ls
-
-# Verify configuration
-"Get server configuration and validate security settings"
-```
-
-**Vulnerability Scanning**:
-
-```bash
-# Scan for known vulnerabilities
-bandit -r openzim_mcp/
-
-# Check dependencies
-safety check
-
-# System-level scanning
-sudo lynis audit system
-```
-
-## Incident Response
-
-### Security Event Detection
-
-**Automated Detection**:
-
-- Path traversal attempts
-- Excessive request rates
-- Invalid input patterns
-- Configuration tampering
-
-**Response Procedures**:
-
-1. **Immediate**: Log and block suspicious activity
-2. **Short-term**: Investigate and assess impact
-3. **Long-term**: Implement additional protections
-
-### Incident Handling
-
-**Security Incident Checklist**:
-
-- [ ] Identify and contain the threat
-- [ ] Preserve logs and evidence
-- [ ] Assess impact and scope
-- [ ] Implement immediate mitigations
-- [ ] Notify relevant stakeholders
-- [ ] Document lessons learned
-- [ ] Update security measures
-
-## Hardening Configuration
-
-### Production Security Profile
-
-```bash
-# Maximum security configuration
-export OPENZIM_MCP_SECURITY__STRICT_PATHS=true
-export OPENZIM_MCP_SECURITY__MAX_PATH_DEPTH=5
-export OPENZIM_MCP_SECURITY__MAX_QUERY_LENGTH=500
-export OPENZIM_MCP_SECURITY__SANITIZE_INPUT=true
-export OPENZIM_MCP_SECURITY__ALLOWED_EXTENSIONS=".zim"
-
-# Logging
-export OPENZIM_MCP_LOGGING__LEVEL=INFO
-export OPENZIM_MCP_LOGGING__JSON=true
-export OPENZIM_MCP_LOGGING__SECURITY_EVENTS=true
-
-# Resource limits
-export OPENZIM_MCP_CONTENT__MAX_CONTENT_LENGTH=100000
-export OPENZIM_MCP_SERVER__MAX_CONCURRENT=10
-export OPENZIM_MCP_SERVER__REQUEST_TIMEOUT=30
-```
-
-### Environment Isolation
-
-**Container Security** (Future):
-
-```dockerfile
-# Example secure container configuration
-FROM python:3.12-slim
-
-# Create non-root user
-RUN useradd -r -s /bin/false zimuser
-
-# Set up secure directories
-RUN mkdir -p /opt/zim-files /var/log/openzim-mcp
-RUN chown zimuser:zimuser /opt/zim-files /var/log/openzim-mcp
-
-# Switch to non-root user
-USER zimuser
-
-# Run with minimal privileges
-CMD ["python", "-m", "openzim_mcp", "/opt/zim-files"]
-```
-
-**Process Isolation**:
-
-```bash
-# Use systemd for process management
-sudo systemctl enable openzim-mcp
-sudo systemctl start openzim-mcp
-
-# Set resource limits
-echo "zimuser soft nofile 1024" >> /etc/security/limits.conf
-echo "zimuser hard nofile 2048" >> /etc/security/limits.conf
-```
-
-## Security Checklist
-
-### Pre-Deployment
-
-- [ ] Dedicated user account created
-- [ ] Appropriate file permissions set
-- [ ] Directory access restricted
-- [ ] Input validation configured
-- [ ] Logging enabled and configured
-- [ ] Security monitoring in place
-- [ ] Firewall rules configured
-- [ ] ZIM files verified and trusted
-
-### Post-Deployment
-
-- [ ] Security logs monitored
-- [ ] Regular security audits scheduled
-- [ ] Update procedures established
-- [ ] Incident response plan documented
-- [ ] Backup and recovery tested
-- [ ] Performance monitoring active
-- [ ] Access controls verified
-- [ ] Documentation updated
-
-### Ongoing Maintenance
-
-- [ ] Regular dependency updates
-- [ ] Security patch management
-- [ ] Log analysis and alerting
-- [ ] Configuration drift detection
-- [ ] Vulnerability assessments
-- [ ] Penetration testing (if applicable)
-- [ ] Security training for operators
-- [ ] Incident response drills
-
-## Security Testing
-
-### Validation Tests
-
-**Path Traversal Testing**:
-
-```bash
-# Test path traversal protection
-# These should all be blocked:
-# ../../../etc/passwd
-# ..\\..\\..\\windows\\system32
-# /etc/passwd
-# C:\Windows\System32
-```
-
-**Input Validation Testing**:
-
-```bash
-# Test input sanitization
-# These should be sanitized or rejected:
-# <script>alert('xss')</script>
-# javascript:alert('xss')
-# data:text/html,<script>alert('xss')</script>
-```
-
-**Resource Exhaustion Testing**:
-
-```bash
-# Test resource limits
-# Large queries, excessive requests, etc.
-```
-
-## Advanced Security
-
-### Future Enhancements
-
-**Planned Security Features**:
-
-- Rate limiting and throttling
-- Authentication and authorization
-- Encrypted communication
-- Audit trail enhancement
-- Advanced threat detection
-
-**Integration Opportunities**:
-
-- SIEM system integration
-- Security orchestration platforms
-- Threat intelligence feeds
-- Compliance frameworks
+- Path/PID redaction in error and diagnostics responses (regex now handles wrapped/quoted/URL-encoded paths).
+- `OPTIONS /mcp` locked behind auth (closed preflight-bypass attack surface).
+- Cache poisoning on transient libzim errors fixed (failed reads no longer write to cache).
+- Redirects resolved before rendering with cycle detection.
+- Heading slugs preserve Unicode (Arabic, Chinese, Cyrillic, Japanese).
+- Rate-limiting acquire made atomic (no transient over-consumption).
+- `get_zim_entries` charges per-entry to prevent batch bypass.
+- `get_related_articles` rejects self-referential refs.
+- `name_filter` sanitized.
+- CORS whitespace-wildcard rejection.
+- Symlink-tightened archive scan (TOCTOU close).
+- Per-entry path sanitization in `get_zim_entries`.
+- Subscription handler `asyncio.CancelledError` re-raised (not swallowed by `gather(return_exceptions=True)`).
+
+For the full review log see the v1.0.0 section of the [CHANGELOG](https://github.com/cameronrye/openzim-mcp/blob/main/CHANGELOG.md#100-2026-05-01).
 
 ---
 
-**Security Questions?** Check the [Troubleshooting Guide](Troubleshooting-Guide) for security-related issues or [open an issue](https://github.com/cameronrye/openzim-mcp/issues) for security concerns.
+**Deploying over HTTP?** [HTTP and Docker Deployment](HTTP-and-Docker-Deployment). **Tuning rate limits?** [Configuration Guide → Rate limiting](Configuration-Guide#rate-limiting). **Architecture?** [Architecture Overview](Architecture-Overview).

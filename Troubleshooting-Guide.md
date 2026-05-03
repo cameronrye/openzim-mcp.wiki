@@ -10,10 +10,12 @@ First, run the server health check to identify issues:
 
 ```bash
 # In your MCP client, ask:
-"Check the server health and diagnose any issues"
+"Check the server health and configuration"
 ```
 
-This will run `get_server_health` and `diagnose_server_state` to identify problems.
+This will run `get_server_health` and `get_server_configuration`. (`diagnose_server_state` and `resolve_server_conflicts` were removed in v1.0 along with multi-instance conflict tracking — these are no longer needed.)
+
+If the server is running over HTTP, you can also probe `/healthz` and `/readyz` directly without a token — both are auth-exempt.
 
 ## Installation Issues
 
@@ -236,19 +238,20 @@ This will run `get_server_health` and `diagnose_server_state` to identify proble
 
 **Issue**: Poor cache performance or cache misses
 
-**Diagnostics**:
+**Diagnostics**: cache stats live inside `get_server_health.cache_performance`:
 
-```bash
-# Check cache statistics
+```text
 "Get server health and show cache performance"
 ```
 
+The `cache_performance` block has `enabled, size, max_size, ttl_seconds, hits, misses, hit_rate`.
+
 **Solutions**:
 
-1. **Increase cache size**: Raise `OPENZIM_MCP_CACHE__MAX_SIZE`
-2. **Increase TTL**: Raise `OPENZIM_MCP_CACHE__TTL_SECONDS`
-3. **Clear cache**: Restart server to clear cache
-4. **Monitor hit rates**: Aim for >70% cache hit rate
+1. **Increase cache size**: Raise `OPENZIM_MCP_CACHE__MAX_SIZE`.
+2. **Increase TTL**: Raise `OPENZIM_MCP_CACHE__TTL_SECONDS`.
+3. **Flush the cache**: There are no `cache_clear` / `cache_stats` / `warm_cache` tools in v1.0 — restart the server to flush. (For pre-warming after restart, call `get_zim_entry` on your high-value entries from your client.)
+4. **Aim for >70% hit rate** for read-heavy workloads.
 
 ## Security Issues
 
@@ -275,34 +278,79 @@ This will run `get_server_health` and `diagnose_server_state` to identify proble
 3. **Check parent directories**: Ensure all parent directories are accessible
 4. **Avoid running as root**: Use appropriate user account
 
-## Multi-Instance Issues
+## HTTP Transport Issues
 
-### Server Conflicts
+### `OpenZimMcpConfigurationError: HTTP transport bound to <host> requires authentication`
 
-**Warning**: `Server conflict detected`
+The safe-default startup check refuses to bind a non-loopback host without an auth token. Either:
 
-**Symptoms**:
+```bash
+export OPENZIM_MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
+# or bind loopback only:
+openzim-mcp --transport http --host 127.0.0.1 ...
+```
 
-- Inconsistent search results
-- Configuration warnings
-- Multiple server instances detected
+### `OpenZimMcpConfigurationError: SSE transport bound to <host> is not allowed`
 
-**Solutions**:
+The SSE transport has no auth middleware in this server, so it must bind 127.0.0.1. For exposed deployments use `--transport http` (streamable HTTP) with `OPENZIM_MCP_AUTH_TOKEN` set.
 
-1. **Run conflict resolution**: Use `resolve_server_conflicts`
-2. **Stop duplicate servers**: Ensure only one server per directory
-3. **Use consistent configuration**: Same settings across instances
-4. **Clean stale instances**: Remove orphaned instance files
+### 401 unauthorized on `/mcp`
 
-### Instance Tracking Problems
+Bearer token missing or wrong. Note `OPTIONS /mcp` is **not** exempt from auth (closed preflight-bypass attack surface) — your client must send `Authorization: Bearer ...` even on preflight if your CORS configuration triggers preflight before the actual request.
 
-**Issue**: False conflict warnings
+`/healthz` and `/readyz` are exempt from auth and useful for unauthenticated probing.
 
-**Solutions**:
+### Browser CORS errors when resuming sessions
 
-1. **Clean instance files**: Remove files in `~/.openzim_mcp_instances/`
-2. **Restart server**: Fresh start clears tracking issues
-3. **Check process IDs**: Ensure no zombie processes
+`Mcp-Session-Id` is in the server's `allow_headers` and `expose_headers` since v1.0. If you have a reverse proxy in front that strips this header, sessions can't resume.
+
+### `OPENZIM_MCP_CORS_ORIGINS` rejected at startup
+
+Wildcard `"*"` is rejected (whitespace-padded `" * "` too). List origins explicitly:
+
+```bash
+export OPENZIM_MCP_CORS_ORIGINS='["https://app.example.com","https://other.example.com"]'
+```
+
+### `UserWarning: Host 'localhost' does not resolve to loopback`
+
+Your `/etc/hosts` maps `localhost` away from `127.0.0.1`. The server emits a warning and treats the host as public, which then triggers the safe-default refusal. Bind explicitly to `127.0.0.1` or fix `/etc/hosts`.
+
+### Health endpoint behavior
+
+- `/healthz` (liveness) — returns 200 OK if the process is running and the event loop is responsive. No auth.
+- `/readyz` (readiness) — returns 200 OK if at least one allowed directory is readable, 503 with `{"status":"not_ready", "reason":"no readable allowed directories"}` otherwise. No auth.
+
+## Per-Entry Resource Issues
+
+### `zim://wikipedia/entry/A/Climate_change` not found
+
+Clients MUST URL-encode `/` as `%2F` in the path segment because FastMCP's URI template engine treats `/` as a segment separator. Correct form:
+
+```
+zim://wikipedia/entry/A%2FClimate_change
+```
+
+A literal slash will fail to route. Other RFC 3986 reserved characters in the path also need encoding.
+
+## Subscription Issues
+
+### Subscriptions never fire
+
+- Check `OPENZIM_MCP_SUBSCRIPTIONS_ENABLED` — set to `false` disables the watcher entirely.
+- Tune `OPENZIM_MCP_WATCH_INTERVAL_SECONDS` (default 5, range 1-60). Slower poll = longer detection latency.
+- Detection is mtime-based — same-size archive replacement is detected via mtime change.
+- A subscriber that doesn't respond within 5 seconds is treated as dead and evicted from the registry; if your client is slow, increase its response timeout or process notifications asynchronously.
+
+## Configuration Errors
+
+### Cleaner `OpenZimMcpConfigurationError` instead of pydantic dump
+
+v1.0 catches `pydantic.ValidationError` from `OpenZimMcpConfig` construction and re-surfaces it as `OpenZimMcpConfigurationError` with a human-readable message naming the offending field. If you're grepping logs for "validation error", search for `OpenZimMcpConfigurationError` instead.
+
+### Path traversal warnings now show `...filename.zim`
+
+Path-traversal rejections previously leaked the canonical allowed-directory layout. v1.0 redacts to `...filename.zim`. The truncated form is expected, not corrupted output.
 
 ## Advanced Debugging
 
@@ -333,8 +381,8 @@ Look for error patterns in server output:
 ### Before Asking for Help
 
 1. **Check this guide**: Review relevant sections above
-2. **Run diagnostics**: Use `diagnose_server_state`
-3. **Check logs**: Look for error messages
+2. **Run diagnostics**: Use `get_server_health` and `get_server_configuration` (note: `diagnose_server_state` was removed in v1.0)
+3. **Check logs**: Look for error messages — error text in v1.0 is safe to copy verbatim (paths and PIDs are redacted)
 4. **Test minimal case**: Reproduce with simple setup
 
 ### Where to Get Help
@@ -349,7 +397,7 @@ When reporting issues, include:
 
 - **Operating system** and version
 - **Python version**: `python --version`
-- **OpenZIM MCP version**: Check `pyproject.toml`
+- **OpenZIM MCP version**: `python -c "import openzim_mcp; print(openzim_mcp.__version__)"` or check `get_server_configuration` (v1.0 reads from `importlib.metadata`; `serverInfo.version` now reports openzim-mcp's actual version, not the FastMCP SDK default)
 - **ZIM file details**: Size, source, name
 - **Error messages**: Full error text
 - **Configuration**: MCP client config (remove sensitive paths)

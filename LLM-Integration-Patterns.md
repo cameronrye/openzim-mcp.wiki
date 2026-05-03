@@ -308,19 +308,26 @@ def summarize_topic(topic):
 
 ### Graceful Degradation
 
+OpenZIM MCP tools return *strings*, not exceptions — they catch internally and render markdown error blocks. So the pattern is "look at the result", not `try/except`. And smart retrieval already handles "wrong path" cases automatically — see [Smart Retrieval System Guide](Smart-Retrieval-System-Guide).
+
 ```python
 def robust_content_access(entry_path):
-    try:
-        # Try direct access first
-        return get_zim_entry(zim_path, entry_path)
-    except EntryNotFound:
-        # Fall back to search
-        search_results = search_zim_file(zim_path, entry_path.split('/')[-1])
-        if search_results:
-            return get_zim_entry(zim_path, search_results[0].path)
-        else:
-            return None
+    # get_zim_entry already runs smart-retrieval fallback internally —
+    # if direct access fails, it tries search-derived candidate terms.
+    result = get_zim_entry(zim_path, entry_path)
+
+    # When smart retrieval bails, the result starts with a markdown error block.
+    if result.startswith("**Operation Failed**") or result.startswith("**Parameter Validation Error**"):
+        # find_entry_by_title is the cheapest "I have a name, give me the path" fallback.
+        suggestions = json.loads(find_entry_by_title(zim_path, entry_path.split("/")[-1]))
+        if suggestions["results"]:
+            return get_zim_entry(zim_path, suggestions["results"][0]["path"])
+        return None
+
+    return result
 ```
+
+For programmatic checks, the underlying exception class hierarchy lives in [openzim_mcp/exceptions.py](https://github.com/cameronrye/openzim-mcp/blob/main/openzim_mcp/exceptions.py): `OpenZimMcpArchiveError`, `OpenZimMcpValidationError`, `OpenZimMcpRateLimitError`, `OpenZimMcpConfigurationError`. They're caught at the tool boundary; you don't see them on the wire.
 
 ### Progressive Content Loading
 
@@ -345,14 +352,18 @@ def progressive_content_load(entry_path):
 ### Performance Tracking
 
 ```python
-# Monitor cache performance
-health = get_server_health()
-cache_hit_rate = health.cache.hit_rate
+# Monitor cache performance — get_server_health returns a JSON STRING.
+import json
+
+health = json.loads(get_server_health())
+cache_hit_rate = health["cache_performance"]["hit_rate"]
 
 if cache_hit_rate < 0.7:
-    # Adjust caching strategy
+    # Adjust caching strategy — see Performance Optimization Guide
     pass
 ```
+
+Note `cache_performance` (not `cache`); fields are `enabled, size, max_size, ttl_seconds, hits, misses, hit_rate`. `process_id` is `[REDACTED]`.
 
 ### Usage Analytics
 
@@ -391,32 +402,101 @@ popular_articles = track_article_access()
 
 ### Multi-ZIM Coordination
 
+Use `search_all` instead of looping over files yourself — it queries every ZIM in the allowed dirs and merges results in one call:
+
 ```python
-# Pattern for working with multiple ZIM files
-def search_across_zims(query, zim_files):
-    all_results = []
-
-    for zim_file in zim_files:
-        results = search_zim_file(zim_file, query, limit=5)
-        all_results.extend(results)
-
-    # Deduplicate and rank results
-    return deduplicate_and_rank(all_results)
+# One round-trip across every ZIM file in the allowed dirs
+results = json.loads(search_all(query, limit_per_file=5))
+# results["per_file_results"] groups hits by file
 ```
+
+### Title-first lookup (skip search overhead)
+
+When you already know the article title, `find_entry_by_title` is much cheaper than full-text search — it tries the normalized `C/<Title>` direct match first (fast path), then falls back to libzim's title-indexed suggester:
+
+```python
+hit = json.loads(find_entry_by_title(zim_path, "Photosynthesis"))
+if hit["results"]:
+    body = get_zim_entry(zim_path, hit["results"][0]["path"])
+```
+
+Set `cross_file=True` to query every allowed archive at once.
+
+### Batch retrieval (HTTP-friendly)
+
+`get_zim_entries` (new in v1.0) takes up to 50 entries per call with per-entry success/failure. Per-entry failures don't abort the batch — particularly valuable over HTTP transport where round-trip cost dominates.
+
+```python
+batch = json.loads(get_zim_entries(
+    [{"zim_file_path": zim_path, "entry_path": p} for p in candidate_paths],
+))
+hits = [r for r in batch["results"] if r["success"]]
+```
+
+For a single archive, the bare-string shape is even cleaner:
+
+```python
+get_zim_entries(["A/Foo", "A/Bar"], zim_file_path=zim_path)
+```
+
+### Cheap context: summary and TOC
+
+`get_entry_summary` returns the lead paragraph(s) without loading the full body. `get_table_of_contents` returns a hierarchical TOC tree. Both are excellent "what's in this article?" probes before deciding to fetch full content:
+
+```python
+toc = json.loads(get_table_of_contents(zim_path, entry_path))
+summary = json.loads(get_entry_summary(zim_path, entry_path, max_words=200))
+```
+
+### Namespace iteration
+
+`browse_namespace` samples (caps at 200 entries on large namespaces). For exhaustive iteration use `walk_namespace`, which is deterministic cursor pagination by entry ID:
+
+```python
+cursor = 0
+while True:
+    page = json.loads(walk_namespace(zim_path, "M", cursor=cursor, limit=200))
+    process(page["entries"])
+    if page["done"]:
+        break
+    cursor = page["next_cursor"]
+```
+
+### MCP prompts
+
+Three pre-built workflow prompts are always available regardless of mode (Simple or Advanced):
+
+- `/research <topic>` — `search_all` → `get_entry_summary` on top hits → ask which thread to pursue
+- `/summarize <zim_file_path> <entry_path>` — TOC + summary + key links combined
+- `/explore <zim_file_path>` — high-level briefing of one archive
+
+If your client supports MCP prompts, surface these as slash commands rather than reimplementing the workflows in your own orchestration.
+
+### MCP resources
+
+Three URI templates also always available:
+
+- `zim://files` — JSON list of every ZIM file
+- `zim://{name}` — overview of one ZIM (metadata, namespace summary, main-page preview)
+- `zim://{name}/entry/{path}` — single entry served with native MIME type (HTML, JSON, image, PDF)
+
+The per-entry resource is great for clients that render content directly (browsers, image viewers). **Clients MUST URL-encode `/` as `%2F`** in the path segment because the URI template engine treats `/` as a separator. Example: `zim://wikipedia_en/entry/A%2FClimate_change`.
+
+Subscribe to `zim://files` or `zim://{name}` for `notifications/resources/updated` when the directory or file changes — see [Resources, Prompts, and Subscriptions](Resources-Prompts-Subscriptions).
+
+### Simple mode considerations
+
+In Simple mode (the default), only `zim_query` is exposed — pass a natural-language query and the server's intent parser routes to the right underlying operation. If your host LLM is small or struggles with large tool catalogs, prefer Simple mode and let the parser do the routing. For LLMs that handle the full surface, switch to Advanced mode (`OPENZIM_MCP_TOOL_MODE=advanced`) for fine-grained control.
 
 ### Contextual Content Assembly
 
 ```python
-# Assemble content from multiple sources
-def create_comprehensive_answer(topic):
-    # Main article
-    main_content = get_main_article(topic)
-
-    # Related concepts
-    related = get_related_articles(topic)
-
-    # External context
-    external_links = extract_external_links(main_content.path)
+# Assemble context from a single article + its outbound neighbours
+def create_comprehensive_answer(zim_path, entry_path):
+    body = get_zim_entry(zim_path, entry_path)
+    related = json.loads(get_related_articles(zim_path, entry_path, limit=10))
+    # related["outbound_results"] = list of neighbour entries
+    return body, related["outbound_results"]
 
     return assemble_comprehensive_response(main_content, related, external_links)
 ```

@@ -45,7 +45,7 @@ make download-test-data
 
 ## Step 2: Start the Server
 
-**Standard Installation:**
+**Standard Installation (Simple mode — the default):**
 
 ```bash
 # Start the server with your ZIM files directory
@@ -54,13 +54,18 @@ openzim-mcp ~/zim-files
 # Or using the module
 python -m openzim_mcp ~/zim-files
 
-# You should see output like:
-# OpenZIM MCP Server starting...
-# Server name: openzim-mcp
-# Allowed directories: ['/home/user/zim-files']
-# Cache enabled: True
-# Server ready for MCP connections.
+# You should see two log lines like:
+# 2026-05-02 15:30:00,000 - openzim_mcp.main - INFO - OpenZIM MCP server started in SIMPLE mode (1 intelligent tool + all underlying tools)
+# 2026-05-02 15:30:00,001 - openzim_mcp.main - INFO - Allowed directories: /home/user/zim-files
 ```
+
+By default the server runs in **Simple mode**, which exposes one natural-language tool (`zim_query`). Phrase requests as questions ("list available ZIM files", "search for biology") and the server routes them to the right underlying operation. To get the full 21-tool surface, pass `--mode advanced`:
+
+```bash
+openzim-mcp --mode advanced ~/zim-files
+```
+
+For network access (long-running service, browser clients, Docker), use `--transport http` and see [HTTP and Docker Deployment](HTTP-and-Docker-Deployment).
 
 **Development Installation:**
 
@@ -195,11 +200,15 @@ Give me search suggestions for "bio"
 
 ### Health Check
 
+In Simple mode (default), phrase as a question:
+
 ```
-Check the server health and status
+What's the server health and cache performance?
 ```
 
-**Expected Response**: Server status, cache information, and performance metrics.
+In Advanced mode, the LLM can call `get_server_health` directly.
+
+**Expected Response**: JSON with `status`, `cache_performance`, `health_checks`, and any warnings/recommendations. `process_id` will be `[REDACTED]`.
 
 ### Performance Test
 
@@ -227,8 +236,7 @@ Congratulations! You now have OpenZIM MCP running successfully. Here's what you 
 
 ### Development
 
-- **[Contributing Guidelines](https://github.com/cameronrye/openzim-mcp/blob/main/CONTRIBUTING.md)** - Contribute to the project
-- **[Testing Guide](https://github.com/cameronrye/openzim-mcp/blob/main/docs/TESTING.md)** - Run tests and add new ones
+- **[Contributing Guidelines](https://github.com/cameronrye/openzim-mcp/blob/main/CONTRIBUTING.md)** - contribute, run tests, and use the dev workflow
 
 ## Troubleshooting
 

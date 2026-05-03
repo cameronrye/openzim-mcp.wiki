@@ -200,9 +200,36 @@ cd openzim-mcp
 uv sync
 ```
 
-## Docker Installation (Coming Soon)
+## Docker Installation
 
-Docker support is planned for future releases. Track progress in [GitHub Issues](https://github.com/cameronrye/openzim-mcp/issues).
+OpenZIM MCP ships a multi-arch image at `ghcr.io/cameronrye/openzim-mcp` (`linux/amd64` + `linux/arm64`). Runs as non-root (uid 10001), includes a built-in healthcheck.
+
+```bash
+# Pull
+docker pull ghcr.io/cameronrye/openzim-mcp:1.0.0
+
+# Run with HTTP transport, bound to all interfaces (the image default).
+# The server REFUSES to bind 0.0.0.0 without OPENZIM_MCP_AUTH_TOKEN.
+docker run --rm -p 8000:8000 \
+  -v /srv/zim:/data:ro \
+  -e OPENZIM_MCP_AUTH_TOKEN="$(openssl rand -hex 32)" \
+  ghcr.io/cameronrye/openzim-mcp:1.0.0
+```
+
+The image entrypoint is `python -m openzim_mcp /data`, so mount your ZIM directory at `/data`. Default env vars in the image: `OPENZIM_MCP_TRANSPORT=http`, `OPENZIM_MCP_HOST=0.0.0.0`, `OPENZIM_MCP_PORT=8000`.
+
+For full deployment guidance (CORS, reverse proxy, healthchecks, systemd) see [HTTP and Docker Deployment](HTTP-and-Docker-Deployment).
+
+## HTTP Transport (long-running service)
+
+For network access without Docker, use `--transport http`:
+
+```bash
+export OPENZIM_MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
+openzim-mcp --transport http --host 127.0.0.1 --port 8000 /srv/zim
+```
+
+The server **refuses to bind a non-loopback host without an auth token** as a safe default. For exposed deployments, terminate TLS at a reverse proxy (Caddy, nginx, traefik). See [HTTP and Docker Deployment](HTTP-and-Docker-Deployment).
 
 ## Verification
 
@@ -237,12 +264,11 @@ make test
 ### Expected Output
 
 ```
-OpenZIM MCP Server starting...
-Server name: openzim-mcp
-Allowed directories: ['/path/to/zim/files']
-Cache enabled: True
-Server ready for MCP connections.
+2026-05-02 15:30:00,000 - openzim_mcp.main - INFO - OpenZIM MCP server started in SIMPLE mode (1 intelligent tool + all underlying tools)
+2026-05-02 15:30:00,001 - openzim_mcp.main - INFO - Allowed directories: /path/to/zim/files
 ```
+
+Default mode is **Simple** (one natural-language tool). For all 21 tools, pass `--mode advanced`.
 
 ## MCP Client Configuration
 

@@ -203,7 +203,31 @@ Follow security best practices:
 
 ### Can I use it with multiple MCP clients?
 
-Yes, but be aware of potential conflicts. Use the conflict detection and resolution tools to manage multiple instances.
+Yes. Multiple instances of OpenZIM MCP coexist freely as of v1.0 — the multi-instance conflict tracking from earlier versions was removed (it caused more friction than it prevented). For HTTP deployments, run as many instances as you need behind a reverse proxy.
+
+### What's the difference between Simple and Advanced mode?
+
+**Simple mode** (the default since v0.6.0) exposes one tool: `zim_query`, which accepts natural-language queries and routes them to the right underlying operation. Best for smaller LLMs or hosts that struggle with large tool catalogs.
+
+**Advanced mode** (`--mode advanced` or `OPENZIM_MCP_TOOL_MODE=advanced`) exposes all 21 specialized tools. Best for hosts that handle large tool surfaces or for scripted workflows that need fine-grained control.
+
+Prompts (`/research`, `/summarize`, `/explore`) and resources (`zim://files`, `zim://{name}`, `zim://{name}/entry/{path}`) are always available regardless of mode.
+
+### Can I run OpenZIM MCP over the network?
+
+Yes, via the streamable HTTP transport. Pass `--transport http` and set `OPENZIM_MCP_AUTH_TOKEN`. The server refuses to bind a non-localhost host without an auth token as a safe default. Multi-arch Docker image at `ghcr.io/cameronrye/openzim-mcp`. See [HTTP and Docker Deployment](HTTP-and-Docker-Deployment).
+
+### Can I subscribe to updates when ZIM files change?
+
+Yes. Subscribe to `zim://files` or `zim://{name}` and the server emits `notifications/resources/updated` whenever the directory contents change or a `.zim` file is replaced. Polling-based; configurable via `OPENZIM_MCP_WATCH_INTERVAL_SECONDS` (default 5s). See [Resources, Prompts, and Subscriptions](Resources-Prompts-Subscriptions).
+
+### Can I batch-fetch entries?
+
+Yes, via `get_zim_entries` (new in v1.0). Up to 50 entries per call with per-entry success/error reporting. Particularly valuable over HTTP transport where round-trip cost matters.
+
+### Is binary content (PDFs, images) supported?
+
+Yes. Use `get_binary_entry` for base64-encoded binary content with metadata. For direct browser/MCP-client rendering, use the `zim://{name}/entry/{path}` resource template — it serves entries with their native MIME type. Note clients must URL-encode `/` as `%2F` in the path segment.
 
 ### How do I integrate with my application?
 
@@ -299,23 +323,11 @@ Learn more about ZIM files:
 - **[GitHub Discussions](https://github.com/cameronrye/openzim-mcp/discussions)** - Ask questions and share ideas
 - **[GitHub Issues](https://github.com/cameronrye/openzim-mcp/issues)** - Report bugs and request features
 
-## Future Plans
+## Staying Updated
 
-### What's coming next?
-
-Planned features include:
-
-- Docker container support
-- Enhanced multi-instance management
-- Performance improvements
-- Additional content formats
-- Web interface (optional)
-
-### How can I stay updated?
-
-- **Watch the repository** on GitHub for updates
-- **Check the [CHANGELOG](https://github.com/cameronrye/openzim-mcp/blob/main/CHANGELOG.md)** for release notes
-- **Follow discussions** for feature announcements
+- **Watch the repository** on GitHub for releases and security advisories
+- **Check the [CHANGELOG](https://github.com/cameronrye/openzim-mcp/blob/main/CHANGELOG.md)** for the latest release notes
+- **Follow [GitHub Discussions](https://github.com/cameronrye/openzim-mcp/discussions)** for announcements and roadmap conversations
 
 ---
 

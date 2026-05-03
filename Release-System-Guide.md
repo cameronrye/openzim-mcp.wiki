@@ -1,53 +1,61 @@
 # Release System Guide
 
-Comprehensive guide to OpenZIM MCP's automated release system with enterprise-grade CI/CD pipeline.
+How OpenZIM MCP gets versioned, released, published to PyPI, and pushed to GHCR.
 
 ## Overview
 
-OpenZIM MCP features a sophisticated automated release system built on [Release Please](https://github.com/googleapis/release-please) and GitHub Actions. This enterprise-grade system ensures reliable, consistent releases with comprehensive validation and automated deployment.
+Releases are driven by [release-please](https://github.com/googleapis/release-please) reading conventional commits on `main`. When a release PR is merged, GitHub Actions builds and publishes the wheel to PyPI (via Trusted Publishing), creates the GitHub Release, and pushes a multi-arch Docker image to `ghcr.io/cameronrye/openzim-mcp`.
 
 ## Release System Architecture
 
 ### Components
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                 Release System Architecture                 │
-│                                                             │
-│  ┌─────────────┐ ┌─────────────┐ ┌─────────────────────┐    │
-│  │ Conventional│ │ Release     │ │    GitHub Actions   │    │
-│  │  Commits    │ │  Please     │ │     Workflows       │    │
-│  │             │ │             │ │                     │    │
-│  │ • feat:     │ │ • Version   │ │ • CI/CD Pipeline    │    │
-│  │ • fix:      │ │ • Changelog │ │ • Testing           │    │
-│  │ • docs:     │ │ • Tags      │ │ • PyPI Deployment   │    │
-│  └─────────────┘ └─────────────┘ └─────────────────────┘    │
-└─────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────┐
+│                    Release System Architecture                   │
+│                                                                  │
+│  ┌────────────┐  ┌────────────┐  ┌──────────────────────────┐    │
+│  │Conventional│  │  Release   │  │    GitHub Actions        │    │
+│  │  Commits   │  │   Please   │  │       Workflows          │    │
+│  │            │  │            │  │                          │    │
+│  │ feat: ...  │  │ • Version  │  │ • test.yml (CI)          │    │
+│  │ fix:  ...  │  │ • Changelog│  │ • release-please.yml     │    │
+│  │ perf: ...  │  │ • Tag      │  │ • release.yml (PyPI)     │    │
+│  │ docs: ...  │  │ • llm.txt  │  │ • docker-publish.yml     │    │
+│  │            │  │   bump     │  │ • tag-release.yml        │    │
+│  └────────────┘  └────────────┘  └──────────────────────────┘    │
+└──────────────────────────────────────────────────────────────────┘
 ```
 
 ### Release Flow
 
 ```
-1. Developer Commits (Conventional Format)
+1. Developer commits (conventional format)
    ↓
-2. Release Please Analysis
+2. release-please.yml analyses commit history on push to main
    ↓
-3. Version Calculation (SemVer)
+3. Version calculated (SemVer)
    ↓
-4. Release PR Creation
+4. Release PR created (updates CHANGELOG.md, pyproject.toml,
+   __init__.py, .release-please-manifest.json, website/llm.txt)
    ↓
-5. Code Review & Approval
+5. Review & merge release PR
    ↓
-6. PR Merge → Release Trigger
+6. release-please pushes the v<X.Y.Z> tag
    ↓
-7. Automated Testing
+7. release.yml triggers on the tag:
+   ↓     - validate-and-prepare (version sync check)
+   ↓     - download ZIM test data + run integration tests
+   ↓     - build wheel + sdist
+   ↓     - publish to PyPI via Trusted Publishing (OIDC, no token)
+   ↓     - create GitHub Release with notes extracted from CHANGELOG
    ↓
-8. Build & Package
-   ↓
-9. PyPI Deployment
-   ↓
-10. GitHub Release Creation
+8. docker-publish.yml triggers on the tag:
+        - build multi-arch image (linux/amd64 + linux/arm64)
+        - push to ghcr.io/cameronrye/openzim-mcp:<X.Y.Z> and :latest
 ```
+
+Note: release-please is configured with `skip-github-release: true` — the GitHub Release is created by `release.yml` *after* PyPI upload succeeds (so PyPI failure doesn't leave an orphan release).
 
 ## Conventional Commits
 
@@ -94,10 +102,10 @@ BREAKING CHANGE: Search results now return different JSON structure
 **Feature Addition**:
 
 ```bash
-feat: add multi-instance conflict detection
+feat: add streamable HTTP transport with bearer-token auth
 
-Implements automatic detection of server instance conflicts
-with configurable sensitivity levels and resolution strategies.
+Adds --transport http with safe-default startup check, CORS
+allow-list, and /healthz/readyz endpoints.
 
 Closes #123
 ```
@@ -192,106 +200,93 @@ The system includes comprehensive validation:
 
 ### Release Please Configuration
 
-**`.release-please-config.json`**:
+**`.release-please-config.json`** (real config — verify against [the file in main](https://github.com/cameronrye/openzim-mcp/blob/main/release-please-config.json)):
 
 ```json
 {
-  "release-type": "python",
-  "package-name": "openzim-mcp",
-  "include-component-in-tag": false,
-  "include-v-in-tag": true,
-  "versioning": "default",
-  "bump-minor-pre-major": true,
-  "bump-patch-for-minor-pre-major": true,
-  "draft": false,
-  "prerelease": false,
-  "changelog-sections": [
-    {"type": "feat", "section": "Features"},
-    {"type": "fix", "section": "Bug Fixes"},
-    {"type": "perf", "section": "Performance Improvements"},
-    {"type": "docs", "section": "Documentation"},
-    {"type": "deps", "section": "Dependencies"}
-  ]
+  "packages": {
+    ".": {
+      "release-type": "python",
+      "package-name": "openzim-mcp",
+      "changelog-sections": [
+        {"type": "feat",     "section": "### Added",         "hidden": false},
+        {"type": "fix",      "section": "### Fixed",         "hidden": false},
+        {"type": "perf",     "section": "### Performance",   "hidden": false},
+        {"type": "deps",     "section": "### Dependencies",  "hidden": false},
+        {"type": "revert",   "section": "### Reverted",      "hidden": false},
+        {"type": "docs",     "section": "### Documentation", "hidden": false},
+        {"type": "refactor", "section": "### Refactored",    "hidden": false},
+        {"type": "style",    "section": "### Style",         "hidden": true},
+        {"type": "test",     "section": "### Tests",         "hidden": true},
+        {"type": "build",    "section": "### Build System",  "hidden": true},
+        {"type": "ci",       "section": "### CI/CD",         "hidden": true},
+        {"type": "chore",    "section": "### Maintenance",   "hidden": true}
+      ],
+      "extra-files": [
+        {"type": "generic", "path": "website/llm.txt", "glob": false}
+      ],
+      "bump-minor-pre-major": true,
+      "bump-patch-for-minor-pre-major": false,
+      "draft": false,
+      "prerelease": false,
+      "draft-pull-request": false,
+      "include-component-in-tag": false,
+      "include-v-in-tag": true,
+      "pull-request-title-pattern": "chore: release ${version}",
+      "tag-separator": "-",
+      "skip-github-release": true,
+      "release-search-depth": 400,
+      "commit-search-depth": 500
+    }
+  }
 }
 ```
 
+Things worth calling out:
+
+- **`extra-files` bumps `website/llm.txt`** on every release so the site's LLM-facing version line stays in sync.
+- **`skip-github-release: true`** — release-please does NOT create the GitHub Release. `release.yml` does, after PyPI upload succeeds.
+- **`bump-patch-for-minor-pre-major: false`** — pre-1.0, `feat:` commits bumped the minor; `fix:` did not auto-bump the patch on a pre-major.
+- Section names use markdown heading prefixes (`### Added`, `### Fixed`, ...), not the bare `Features` / `Bug Fixes` style.
+
 ### GitHub Actions Workflows
 
-#### Release Please Workflow
+The actual workflow files (in `.github/workflows/`) are richer than the schematics below — these are summaries; see the files for full step lists.
 
-```yaml
-name: Release Please
-on:
-  push:
-    branches: [main]
-  workflow_dispatch:
+#### `release-please.yml`
 
-jobs:
-  release-please:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: google-github-actions/release-please-action@v4
-        with:
-          release-type: python
-          package-name: openzim-mcp
-```
+Triggered on push to `main` and `workflow_dispatch`. Permissions: `contents/pull-requests/actions: write`. Steps:
 
-#### Release Workflow
+1. Run `googleapis/release-please-action` against `release-please-config.json` + `.release-please-manifest.json`.
+2. `notify-release-pr` job posts a comment with the PR diff summary.
+3. `validate-release` job (post-merge): compares the tag, `pyproject.toml`, `__init__.py`, and `.release-please-manifest.json` to ensure they all agree.
+4. `trigger-release` job: pushes the version tag (which triggers `release.yml`).
 
-```yaml
-name: Release
-on:
-  release:
-    types: [published]
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Tag to release'
-        required: false
+#### `release.yml`
 
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Run comprehensive tests
-      - name: Validate version synchronization
-      - name: Security scanning
+Triggered on tag push (`v*`) and `workflow_dispatch` with optional `create_tag` / `release_type` inputs.
 
-  build:
-    needs: test
-    runs-on: ubuntu-latest
-    steps:
-      - name: Build package
-      - name: Upload to PyPI
-      - name: Create GitHub release
-```
+1. **`validate-and-prepare`** — checkout, version sync check, optional tag creation.
+2. **Test** — install deps, download ZIM test data (`make download-test-data`), run unit + integration tests.
+3. **Build** — `python -m build` → wheel + sdist.
+4. **Publish to PyPI** — uses **PyPI Trusted Publishing** (`id-token: write`, environment `pypi`); no API token is stored in the repo. `skip-existing: true` so re-runs against an already-published version don't fail.
+5. **Create GitHub Release** — extracts notes from `CHANGELOG.md` for the released version via regex, attaches the built wheel + sdist.
 
-## Release Metrics
+#### `docker-publish.yml`
 
-### Version History
+Triggered on tag push (`v*`).
 
-Track release frequency and types:
+1. Set up QEMU + buildx for cross-arch builds.
+2. Log in to `ghcr.io`.
+3. `docker buildx build --platform linux/amd64,linux/arm64 --push -t ghcr.io/cameronrye/openzim-mcp:<version> -t ghcr.io/cameronrye/openzim-mcp:latest`.
 
-```
-v0.4.0 (2025-09-15) - Major feature release
-├── feat: overhaul release system
-├── feat: add multi-instance management
-└── feat: enhance smart retrieval
+#### `tag-release.yml`
 
-v0.3.1 (2025-09-15) - Bug fix release
-├── fix: add manual trigger support
-└── fix: ensure correct tag checkout
+Fallback workflow for emergency tag-only releases when release-please isn't appropriate (e.g. you've already created the tag manually). Same pipeline as `release.yml` triggered explicitly.
 
-v0.3.0 (2025-09-15) - Feature release
-└── feat: add automated version bumping
-```
+## Release history
 
-### Release Statistics
-
-- **Average time between releases**: 2-3 days
-- **Release success rate**: 98%
-- **Automated vs manual releases**: 95% automated
-- **Breaking changes frequency**: <5% of releases
+For the full version history and what shipped in each release, see the [CHANGELOG](https://github.com/cameronrye/openzim-mcp/blob/main/CHANGELOG.md). Release tags are at [github.com/cameronrye/openzim-mcp/releases](https://github.com/cameronrye/openzim-mcp/releases).
 
 ## Troubleshooting
 
@@ -332,15 +327,17 @@ v0.3.0 (2025-09-15) - Feature release
 **Symptoms**: Package build succeeds but PyPI upload fails
 **Causes**:
 
-- Authentication issues
-- Version already exists
+- PyPI Trusted Publishing OIDC misconfiguration (project name / environment mismatch)
+- Version already exists on PyPI (re-run case)
 - Package validation errors
 
 **Solutions**:
 
-1. Check PyPI credentials
-2. Verify version uniqueness
-3. Validate package structure
+1. Verify the `pypi` environment is configured in repo Settings → Environments and the OIDC publisher is registered on PyPI for this repo+workflow+environment combination.
+2. The workflow uses `skip-existing: true`, so re-runs against an already-published version are non-fatal — but a true conflict (same version, different artifact) requires bumping the version.
+3. Run `twine check dist/*` locally to validate package structure.
+
+There are no PyPI API tokens stored in the repo to rotate — Trusted Publishing uses short-lived OIDC tokens.
 
 ### Diagnostic Commands
 
@@ -372,37 +369,6 @@ python -m build
 twine check dist/*
 ```
 
-## Future Enhancements
-
-### Planned Improvements
-
-1. **Pre-release Support**:
-   - Alpha/beta release channels
-   - Feature flag management
-   - Staged rollouts
-
-2. **Enhanced Validation**:
-   - Integration test requirements
-   - Performance benchmarks
-   - Security compliance checks
-
-3. **Release Analytics**:
-   - Usage metrics integration
-   - Error rate monitoring
-   - Rollback capabilities
-
-4. **Multi-environment Deployment**:
-   - Staging environment validation
-   - Canary deployments
-   - Blue-green releases
-
-### Integration Opportunities
-
-- **Container Registry**: Docker image releases
-- **Package Managers**: Conda, Homebrew support
-- **Documentation**: Automatic docs deployment
-- **Monitoring**: Release impact tracking
-
 ---
 
-**Need help with releases?** Check the [Release Process Guide](https://github.com/cameronrye/openzim-mcp/blob/main/docs/RELEASE_PROCESS_GUIDE.md) for detailed instructions.
+**Source files:** [release-please-config.json](https://github.com/cameronrye/openzim-mcp/blob/main/release-please-config.json), [.github/workflows/release-please.yml](https://github.com/cameronrye/openzim-mcp/blob/main/.github/workflows/release-please.yml), [.github/workflows/release.yml](https://github.com/cameronrye/openzim-mcp/blob/main/.github/workflows/release.yml), [.github/workflows/docker-publish.yml](https://github.com/cameronrye/openzim-mcp/blob/main/.github/workflows/docker-publish.yml).

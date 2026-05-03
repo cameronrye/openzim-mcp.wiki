@@ -1,509 +1,261 @@
 # Architecture Overview
 
-Technical documentation of the OpenZIM MCP system architecture and design.
+Module map, transports, and the v1.0 `zim/` package layout.
 
-## System Architecture
+> **Source of truth:** [openzim_mcp/](https://github.com/cameronrye/openzim-mcp/tree/main/openzim_mcp). The README's [Project Structure section](https://github.com/cameronrye/openzim-mcp#project-structure) mirrors the on-disk layout — this page explains *why* it's organized that way.
 
-OpenZIM MCP follows a modular, layered architecture designed for performance, security, and maintainability.
+## High-level layers
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                    MCP Client Layer                         │
-│              (Claude, Custom Clients, etc.)                 │
-└─────────────────────┬───────────────────────────────────────┘
-                      │ MCP Protocol
-┌─────────────────────▼───────────────────────────────────────┐
-│                 OpenZIM MCP Server                          │
-│  ┌─────────────┐ ┌─────────────┐ ┌─────────────────────┐    │
-│  │   Server    │ │   Security  │ │   Instance Tracker  │    │
-│  │   Core      │ │   Layer     │ │   & Health Monitor  │    │
-│  └─────────────┘ └─────────────┘ └─────────────────────┘    │
-└─────────────────────┬───────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────┐
+│                      MCP Client Layer                            │
+│         (Claude Desktop, Claude Code, Inspector, custom)         │
+└─────────────────────┬───────────────────────┬────────────────────┘
+                      │ stdio                 │ streamable HTTP / SSE
+┌─────────────────────▼───────────────────────▼────────────────────┐
+│                     OpenZIM MCP Server                           │
+│  ┌────────────┐ ┌──────────────┐ ┌────────────┐ ┌────────────┐   │
+│  │   Server   │ │  HTTP/SSE    │ │  Subscrip- │ │  Security  │   │
+│  │   core     │ │  transport   │ │  tions     │ │   layer    │   │
+│  │ (server.py)│ │(http_app.py) │ │(subscrip…) │ │(security)  │   │
+│  └────────────┘ └──────────────┘ └────────────┘ └────────────┘   │
+└─────────────────────┬────────────────────────────────────────────┘
                       │
-┌─────────────────────▼───────────────────────────────────────┐
-│                 Business Logic Layer                        │
-│  ┌─────────────┐ ┌─────────────┐ ┌─────────────────────┐    │
-│  │    Cache    │ │   Content   │ │    ZIM Operations   │    │
-│  │   Manager   │ │  Processor  │ │  & Smart Retrieval  │    │
-│  └─────────────┘ └─────────────┘ └─────────────────────┘    │
-└─────────────────────┬───────────────────────────────────────┘
+┌─────────────────────▼────────────────────────────────────────────┐
+│                    Tool Surface (advanced=21, simple=1)          │
+│  tools/{file,content,search,navigation,structure,                │
+│          metadata,server,resource,prompts}_tools.py              │
+└─────────────────────┬────────────────────────────────────────────┘
                       │
-┌─────────────────────▼───────────────────────────────────────┐
-│                   Data Access Layer                         │
-│  ┌─────────────┐ ┌─────────────┐ ┌─────────────────────┐    │
-│  │   libzim    │ │ File System │ │   Configuration     │    │
-│  │  Interface  │ │   Access    │ │   & Validation      │    │
-│  └─────────────┘ └─────────────┘ └─────────────────────┘    │
-└─────────────────────┬───────────────────────────────────────┘
+┌─────────────────────▼────────────────────────────────────────────┐
+│                       Business Logic                             │
+│  ┌────────────┐ ┌──────────────┐ ┌──────────────────────────┐    │
+│  │   Cache    │ │   Content    │ │   ZIM operations         │    │
+│  │  (LRU+TTL) │ │  processor   │ │   (zim/ package, mixin)  │    │
+│  │ (cache.py) │ │              │ │                          │    │
+│  └────────────┘ └──────────────┘ └──────────────────────────┘    │
+│  ┌────────────┐ ┌──────────────┐ ┌──────────────────────────┐    │
+│  │   Async    │ │ Rate limiter │ │ Intent parser / simple   │    │
+│  │ operations │ │              │ │ tools (NL routing)       │    │
+│  └────────────┘ └──────────────┘ └──────────────────────────┘    │
+└─────────────────────┬────────────────────────────────────────────┘
                       │
-┌─────────────────────▼───────────────────────────────────────┐
-│                 Storage Layer                               │
-│        ZIM Files, Cache, Logs, Instance Tracking            │
-└─────────────────────────────────────────────────────────────┘
+┌─────────────────────▼────────────────────────────────────────────┐
+│                    Data Access Layer                             │
+│  ┌────────────┐ ┌──────────────┐ ┌──────────────────────────┐    │
+│  │   libzim   │ │  filesystem  │ │   Config & validation    │    │
+│  │ (Archive,  │ │  (allowed    │ │   (config.py + pydantic) │    │
+│  │  Searcher) │ │   dirs only) │ │                          │    │
+│  └────────────┘ └──────────────┘ └──────────────────────────┘    │
+└──────────────────────────────────────────────────────────────────┘
 ```
 
-## Core Components
-
-### 1. Server Core (`server.py`)
-
-**Responsibilities**:
-
-- MCP protocol implementation
-- Request routing and handling
-- Tool registration and execution
-- Error handling and response formatting
-
-**Key Features**:
-
-- Asynchronous request processing
-- Structured logging
-- Health monitoring
-- Graceful shutdown handling
-
-### 2. Security Layer (`security.py`)
-
-**Responsibilities**:
-
-- Input validation and sanitization
-- Path traversal protection
-- Access control enforcement
-- Security policy implementation
-
-**Security Features**:
-
-- Whitelist-based directory access
-- Path normalization and validation
-- Input length limits
-- File extension validation
-
-### 3. Cache Manager (`cache.py`)
-
-**Responsibilities**:
-
-- LRU cache with TTL support
-- Cache key generation and management
-- Performance metrics collection
-- Memory usage optimization
-
-**Cache Strategy**:
-
-- Content-based caching for search results
-- Entry path mapping cache
-- Metadata caching
-- Configurable size and TTL limits
-
-### 4. Content Processor (`content_processor.py`)
-
-**Responsibilities**:
-
-- HTML to text conversion
-- Content formatting and cleanup
-- Snippet generation
-- Link extraction
-
-**Processing Features**:
-
-- Preserves formatting structure
-- Handles various content types
-- Configurable content limits
-- Smart truncation
-
-### 5. ZIM Operations (`zim_operations.py`)
-
-**Responsibilities**:
-
-- ZIM file access and management
-- Search operations
-- Entry retrieval
-- Metadata extraction
-
-**Smart Features**:
-
-- Automatic path resolution
-- Fallback search mechanisms
-- Namespace browsing
-- Article structure analysis
-
-### 6. Instance Tracker (`instance_tracker.py`)
-
-**Responsibilities**:
-
-- Multi-instance management
-- Conflict detection and resolution
-- Process monitoring
-- Configuration validation
-
-**Enterprise Features**:
-
-- Automatic instance registration
-- Stale instance cleanup
-- Configuration hash comparison
-- Health monitoring integration
-
-### 7. Smart Retrieval System
-
-**Responsibilities**:
-
-- Intelligent entry path resolution
-- Path mapping cache management
-- Automatic fallback strategies
-- Performance optimization
-
-**Advanced Capabilities**:
-
-- Pattern learning and recognition
-- Confidence-based caching
-- Multiple search strategies
-- Transparent operation
-
-## Request Flow
-
-### Typical Request Processing
-
-```
-1. MCP Client Request
-   ↓
-2. Server Core (request validation)
-   ↓
-3. Security Layer (authorization check)
-   ↓
-4. Cache Manager (cache lookup)
-   ↓ (cache miss)
-5. ZIM Operations (data retrieval)
-   ↓
-6. Content Processor (formatting)
-   ↓
-7. Cache Manager (cache storage)
-   ↓
-8. Server Core (response formatting)
-   ↓
-9. MCP Client Response
-```
-
-### Smart Retrieval Flow
-
-```
-1. Direct Entry Access Attempt
-   ↓ (fails)
-2. Search-Based Fallback
-   ↓
-3. Path Mapping Cache Check
-   ↓ (miss)
-4. Multiple Search Strategies
-   ↓
-5. Best Match Selection
-   ↓
-6. Path Mapping Cache Update
-   ↓
-7. Content Retrieval
-```
-
-## Module Structure
-
-### Core Modules
+## Module structure
 
 ```
 openzim_mcp/
-├── __init__.py          # Package initialization and version
-├── __main__.py          # CLI entry point
-├── main.py              # Application entry point
-├── server.py            # MCP server implementation
-├── config.py            # Configuration management
-├── security.py          # Security and validation
-├── cache.py             # Caching functionality
-├── content_processor.py # Content processing
-├── zim_operations.py    # ZIM file operations
-├── instance_tracker.py  # Multi-instance management
-├── exceptions.py        # Custom exceptions
-└── constants.py         # Application constants
+├── __init__.py
+├── __main__.py              # CLI entry — reads --mode/--transport/--host/--port
+├── server.py                # OpenZimMcpServer + DI wiring + tool registration
+├── http_app.py              # Streamable-HTTP / SSE Starlette app, auth, CORS, /healthz, /readyz
+├── subscriptions.py         # MtimeWatcher + SubscriberRegistry (resource subscriptions)
+├── simple_tools.py          # zim_query NL handler (Simple mode)
+├── intent_parser.py         # NL intent → underlying-tool routing
+├── config.py                # OpenZimMcpConfig (pydantic-settings)
+├── defaults.py              # Frozen-dataclass defaults referenced by config.py
+├── cache.py                 # LRU+TTL cache (with optional disk persistence)
+├── rate_limiter.py          # Token-bucket limiter, per-client + per-operation
+├── content_processor.py     # HTML→text, summary extraction, link filtering
+├── security.py              # PathValidator, sanitize_input, redact_paths_in_message
+├── async_operations.py      # asyncio.to_thread wrappers around blocking ZIM I/O
+├── timeout_utils.py         # bounded-time helpers
+├── error_messages.py        # markdown error templates
+├── exceptions.py            # OpenZimMcp* exception hierarchy
+├── constants.py             # cross-module constants (input limits, thresholds)
+├── types.py                 # shared TypedDicts / Protocols
+├── zim_operations.py        # 39-line back-compat shim — re-exports from zim/
+├── zim/                     # ZIM operations package (split for v1.0)
+│   ├── __init__.py
+│   ├── archive.py           # ZimOperations(_SearchMixin, _ContentMixin, _StructureMixin, _NamespaceMixin)
+│   ├── search.py            # _SearchMixin
+│   ├── content.py           # _ContentMixin
+│   ├── structure.py         # _StructureMixin
+│   └── namespace.py         # _NamespaceMixin
+└── tools/                   # MCP tool registration (one file per category)
+    ├── __init__.py
+    ├── file_tools.py        # list_zim_files
+    ├── content_tools.py     # get_zim_entry, get_zim_entries
+    ├── navigation_tools.py  # browse_namespace, walk_namespace, search_with_filters, get_search_suggestions
+    ├── search_tools.py      # search_zim_file, search_all, find_entry_by_title
+    ├── metadata_tools.py    # get_zim_metadata, get_main_page, list_namespaces
+    ├── structure_tools.py   # get_article_structure, extract_article_links, get_entry_summary, get_table_of_contents, get_binary_entry, get_related_articles
+    ├── server_tools.py      # get_server_health, get_server_configuration
+    ├── resource_tools.py    # zim:// resources + per-entry template
+    └── prompts.py           # /research, /summarize, /explore
 ```
 
-### Enhanced Module Responsibilities
+## Core components
 
-#### Core Infrastructure
+### Server core (`server.py`)
 
-- **`server.py`**: Enhanced with health monitoring and diagnostics
-- **`config.py`**: Expanded configuration with validation and profiles
-- **`security.py`**: Advanced security features and input validation
-
-#### Business Logic
-
-- **`zim_operations.py`**: Smart retrieval system integration
-- **`cache.py`**: Multi-layer caching with performance metrics
-- **`content_processor.py`**: Enhanced content analysis and link extraction
-
-#### Enterprise Features
-
-- **`instance_tracker.py`**: Multi-instance management and conflict resolution
-- **Smart Retrieval**: Integrated path resolution and fallback mechanisms
-- **Health Monitoring**: Comprehensive system diagnostics and metrics
-
-### Configuration System
+`OpenZimMcpServer` wires the dependency graph:
 
 ```python
-# Hierarchical configuration with validation
-class OpenZimMcpConfig:
+config            → OpenZimMcpConfig
+path_validator    → PathValidator(allowed_directories)
+cache             → OpenZimMcpCache(config.cache)
+content_processor → ContentProcessor(config.content)
+zim_operations    → ZimOperations(config, path_validator, cache, content_processor)
+async_zim_ops     → AsyncOperations(zim_operations)
+rate_limiter      → RateLimiter(config.rate_limit)
+subscriber_reg    → SubscriberRegistry()  (only when subscriptions_enabled)
+simple_tools_h    → SimpleToolsHandler(zim_operations, async_zim_operations)
+```
+
+Tool registration is dispatched from `tools/__init__.py:register_all_tools(server)`. In Simple mode, only `zim_query` is registered as a *new* tool — the underlying advanced tools are still registered for routing but aren't surfaced to the MCP client unless `tool_mode='advanced'`.
+
+### HTTP / SSE transport (`http_app.py`)
+
+Owns streamable-HTTP and legacy-SSE concerns so `server.py` stays focused on MCP-protocol logic:
+
+- **Starlette app** with `/healthz` (liveness — always 200) and `/readyz` (returns 503 if no allowed directory is readable).
+- **`BearerTokenAuthMiddleware`** — timing-safe `hmac.compare_digest`; never logs the attempted token; `OPTIONS` is *not* exempt; `/healthz`/`/readyz` are.
+- **CORS** — explicit allow-list via `apply_cors_middleware`; wildcard `*` rejected at config-load time. `Mcp-Session-Id` is in `allow_headers` and `expose_headers` so browser clients can resume sessions.
+- **`check_safe_startup`** — refuses to bind a non-loopback host without an auth token (HTTP) or any non-loopback host (SSE has no auth middleware).
+- **Lifespan wrapping** — the subscription watcher is started/stopped via a wrapper around FastMCP's own lifespan context (FastMCP's `streamable_http_app()` supplies its own custom lifespan, which means `add_event_handler('startup', …)` is silently a no-op).
+
+See [HTTP and Docker Deployment](HTTP-and-Docker-Deployment) for operator-level guidance.
+
+### Subscriptions (`subscriptions.py`)
+
+Polling-based mtime watcher:
+
+- **`MtimeWatcher`** — periodically scans every allowed directory; emits change events on file add/remove and on `.zim` mtime change (catches same-size archive replacement).
+- **`SubscriberRegistry`** — maps subscribed URI → set of subscriber callbacks. Fan-out is concurrent (`asyncio.gather`); per-subscriber send is bounded by `TIMEOUTS.SUBSCRIPTION_SEND_SECONDS` so one hung subscriber doesn't block others.
+- Tunable via `OPENZIM_MCP_WATCH_INTERVAL_SECONDS` (default 5, range 1-60); disable with `OPENZIM_MCP_SUBSCRIPTIONS_ENABLED=false`.
+- Implementation note: handler registration uses a private FastMCP attribute (`_mcp_server`); see `docs/superpowers/notes/2026-05-01-subscription-api-spike.md` in the repo for the SDK-behaviour analysis.
+
+### Security layer (`security.py`)
+
+- **`PathValidator.validate_path`** — regex-based traversal-pattern check + `Path.is_relative_to(allowed_dir)` containment + canonical resolution.
+- **`PathValidator.validate_zim_file`** — re-resolves the file and re-checks containment after open to close the TOCTOU window between path validation and the eventual libzim open (defends against symlink swaps).
+- **`sanitize_input`** — strips control characters, caps length per input class.
+- **`redact_paths_in_message`** / **`sanitize_path_for_error`** — regex `_ABS_PATH_RE` redacts absolute paths (cross-platform `/` and `\`, wrapped/quoted forms like `(/opt/foo)` / `"/opt/bar"` / `file=/opt/foo`, and URL-decoded forms like `%2Fopt%2Fzims`). Used in every error message and in diagnostics tools.
+
+### Cache (`cache.py`)
+
+Single LRU+TTL cache shared across all tools and the smart-retrieval path-mapping store. Backed by an in-memory `OrderedDict`; optional disk persistence at `~/.cache/openzim-mcp` (off by default).
+
+Cache stats: `enabled, size, max_size, ttl_seconds, hits, misses, hit_rate`. Surfaced inside `get_server_health.cache_performance` — there are no separate management tools (`warm_cache`, `cache_stats`, `cache_clear` were removed in v1.0; restart to flush).
+
+### Rate limiter (`rate_limiter.py`)
+
+- Token bucket per global `RateLimitConfig`, with optional per-operation overrides (`per_operation_limits` dict).
+- Per-client bucket map with LRU eviction (10k cap) so client identity scopes the limit.
+- Global + per-operation acquire is **atomic** — single pass over both buckets, no transient over-consumption.
+- `get_zim_entries` charges per-entry to prevent batch bypass.
+
+### ZIM operations (`zim/` package)
+
+`zim_operations.py` is now a 39-line back-compat shim. Real code lives in `openzim_mcp/zim/`, split by concern:
+
+```python
+class ZimOperations(_SearchMixin, _ContentMixin, _StructureMixin, _NamespaceMixin):
+    """Composed via mixins so each domain (search, content, structure,
+    namespace) lives in its own file. The class proper holds the
+    constructor and the handful of cross-cutting helpers (file listing,
+    metadata, main-page lookup, shared entry-resolution fallback)."""
+```
+
+| Mixin | File | Domain |
+|-------|------|--------|
+| `_SearchMixin` | `zim/search.py` | full-text search, suggestions, cross-file `search_all`, title-indexed lookup |
+| `_ContentMixin` | `zim/content.py` | entry retrieval, redirect resolution, smart-retrieval fallback, batch `get_entries` |
+| `_StructureMixin` | `zim/structure.py` | TOC, link extraction, summary, related articles, binary entries |
+| `_NamespaceMixin` | `zim/namespace.py` | `browse_namespace`, `walk_namespace`, `list_namespaces` |
+
+Each mixin uses the same shared services injected into the parent: `config`, `path_validator`, `cache`, `content_processor`. The shim exists because external callers (and tests) were importing from `openzim_mcp.zim_operations` for years; the package layout is treated as an implementation detail.
+
+### Tools package (`tools/`)
+
+One file per category. Every file exports a `register_*_tools(server)` function called from `tools/__init__.py:register_all_tools`. Tools are decorated with `@server.mcp.tool()` (FastMCP) and forward to either `server.async_zim_operations` (for blocking ZIM I/O dispatched via `asyncio.to_thread`) or `server.zim_operations` (for cheap synchronous helpers).
+
+## Configuration
+
+```python
+class OpenZimMcpConfig(BaseSettings):
+    # Top-level
+    allowed_directories: List[str]
+    server_name: str = "openzim-mcp"
+    tool_mode: Literal["advanced", "simple"] = "simple"
+    transport: Literal["stdio", "http", "sse"] = "stdio"
+    host: str = "127.0.0.1"
+    port: int = 8000
+    auth_token: Optional[SecretStr] = None
+    cors_origins: List[str] = []
+    watch_interval_seconds: int = 5
+    subscriptions_enabled: bool = True
+
+    # Component sub-configs
     cache: CacheConfig
     content: ContentConfig
     logging: LoggingConfig
-    server: ServerConfig
-    security: SecurityConfig
-    instance: InstanceConfig
+    rate_limit: RateLimitConfig
 ```
 
-### Dependency Injection
+There is no `SecurityConfig` and no `InstanceConfig` — security policy is hard-coded in `security.py` and instance tracking was removed in v1.0. See [Configuration Guide](Configuration-Guide) for every supported field.
 
-```python
-# Modular design with dependency injection
-class OpenZimMcpServer:
-    def __init__(
-        self,
-        config: OpenZimMcpConfig,
-        cache_manager: CacheManager,
-        content_processor: ContentProcessor,
-        zim_operations: ZimOperations,
-        security_validator: SecurityValidator,
-        instance_tracker: InstanceTracker
-    ):
-        # Component initialization
-```
-
-## Design Patterns
-
-### 1. Strategy Pattern
-
-**Used for**: Content processing strategies
-
-```python
-class ContentProcessor:
-    def __init__(self, strategies: Dict[str, ProcessingStrategy]):
-        self.strategies = strategies
-
-    def process(self, content_type: str, content: str) -> str:
-        strategy = self.strategies.get(content_type, self.default_strategy)
-        return strategy.process(content)
-```
-
-### 2. Factory Pattern
-
-**Used for**: ZIM file handler creation
-
-```python
-class ZimHandlerFactory:
-    @staticmethod
-    def create_handler(zim_file_path: str) -> ZimHandler:
-        # Create appropriate handler based on file characteristics
-        return ZimHandler(zim_file_path)
-```
-
-### 3. Observer Pattern
-
-**Used for**: Health monitoring and metrics
-
-```python
-class HealthMonitor:
-    def __init__(self):
-        self.observers = []
-
-    def notify_health_change(self, health_data: HealthData):
-        for observer in self.observers:
-            observer.on_health_update(health_data)
-```
-
-### 4. Decorator Pattern
-
-**Used for**: Caching and logging
-
-```python
-@cache_result(ttl=3600)
-@log_performance
-def search_zim_file(self, zim_file_path: str, query: str) -> List[SearchResult]:
-    # Implementation
-```
-
-## Performance Architecture
-
-### Caching Strategy
+## Data flow — typical tool call (stdio)
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                    Cache Layers                             │
-│                                                             │
-│  ┌─────────────┐ ┌─────────────┐ ┌─────────────────────┐    │
-│  │   L1 Cache  │ │   L2 Cache  │ │     L3 Cache        │    │
-│  │  (Memory)   │ │ (Metadata)  │ │  (Path Mapping)     │    │
-│  │             │ │             │ │                     │    │
-│  │ • Search    │ │ • ZIM Meta  │ │ • Entry Paths       │    │
-│  │ • Content   │ │ • Structure │ │ • Namespace Info    │    │
-│  │ • Links     │ │ • Health    │ │ • Suggestions       │    │
-│  └─────────────┘ └─────────────┘ └─────────────────────┘    │
-└─────────────────────────────────────────────────────────────┘
+MCP client         FastMCP                Server core         async_zim_operations         ZimOperations         libzim
+    │                  │                        │                          │                       │                  │
+    │── tools/call ───▶│                        │                          │                       │                  │
+    │                  │── @mcp.tool wrapper ──▶│                          │                       │                  │
+    │                  │                        │── rate_limiter.check ───▶│                       │                  │
+    │                  │                        │── sanitize_input        ─│                       │                  │
+    │                  │                        │── async_op.fn ──────────▶│── to_thread(fn) ─────▶│── Archive.open ─▶│
+    │                  │                        │                          │                       │── … ZIM I/O ────▶│
+    │                  │                        │◀──── markdown / JSON ────│                       │                  │
+    │                  │◀── tool result ────────│                          │                       │                  │
+    │◀── result ───────│                        │                          │                       │                  │
 ```
 
-### Asynchronous Processing
+Errors anywhere in the chain are caught by the tool wrapper and rendered to a markdown error string by `_create_enhanced_error_message`; absolute paths are redacted before the string is returned.
 
-```python
-# Non-blocking operations for better performance
-async def handle_request(self, request: McpRequest) -> McpResponse:
-    # Asynchronous request processing
-    result = await self.process_async(request)
-    return self.format_response(result)
-```
+## Data flow — HTTP transport
 
-### Resource Management
-
-```python
-# Efficient resource cleanup
-class ZimFileManager:
-    def __init__(self):
-        self.open_files = {}
-        self.file_locks = {}
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        self.cleanup_resources()
-```
-
-## Security Architecture
-
-### Defense in Depth
+`serve_streamable_http(server)` mounts FastMCP on a Starlette app, then attaches middleware in **LIFO** order so CORS is the *outer* layer and bearer-auth is *inner*:
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                  Security Layers                            │
-│                                                             │
-│  ┌─────────────┐ ┌─────────────┐ ┌─────────────────────┐    │
-│  │   Input     │ │    Path     │ │      Access         │    │
-│  │ Validation  │ │ Validation  │ │     Control         │    │
-│  │             │ │             │ │                     │    │
-│  │ • Sanitize  │ │ • Normalize │ │ • Directory Limits  │    │
-│  │ • Length    │ │ • Traversal │ │ • File Extensions   │    │
-│  │ • Type      │ │ • Resolve   │ │ • Permission Check  │    │
-│  └─────────────┘ └─────────────┘ └─────────────────────┘    │
-└─────────────────────────────────────────────────────────────┘
+client → CORS middleware → BearerTokenAuthMiddleware → FastMCP MCP routes
+                              │
+                              └── /healthz, /readyz exempt (auth bypass)
 ```
 
-### Security Validation Pipeline
+Why CORS-outer-than-auth: a 401 from auth must still carry `Access-Control-Allow-Origin` headers, otherwise browsers see an opaque CORS error instead of "401 unauthorized".
 
-```python
-def validate_request(self, request: McpRequest) -> ValidationResult:
-    # 1. Input validation
-    self.validate_input(request.params)
+The subscription watcher is started on app startup via a `lifespan_context` wrapper (FastMCP supplies its own lifespan, so `add_event_handler('startup', …)` is silently a no-op).
 
-    # 2. Path validation
-    self.validate_paths(request.file_paths)
+## What was removed in v1.0
 
-    # 3. Access control
-    self.check_access_permissions(request.file_paths)
+- **`instance_tracker.py`** — multi-instance conflict tracking (and its tools `diagnose_server_state`, `resolve_server_conflicts`) was deleted entirely. HTTP server instances now coexist freely.
+- **Cache management tools** (`warm_cache`, `cache_stats`, `cache_clear`) — the cache itself remains; explicit management tools were dropped. Restart the server to flush.
+- **`get_random_entry`** — exploratory helper that didn't pull its weight.
 
-    # 4. Rate limiting (future)
-    self.check_rate_limits(request.client_id)
+These removals reduced the advanced tool surface from 27 to 21.
 
-    return ValidationResult.VALID
-```
+## Horizontal scaling
 
-## Monitoring and Observability
+The server is per-process; multiple HTTP instances coexist freely. Standard pattern:
 
-### Health Monitoring
+- Run N instances behind a TLS-terminating reverse proxy (Caddy, nginx, traefik).
+- Each instance has its own cache (no cross-process coordination).
+- Persistent cache on shared storage is *not* recommended unless you handle concurrent-writer issues at the storage layer — the on-disk cache uses simple file rewrites.
+- `/healthz` and `/readyz` are reverse-proxy-friendly.
 
-```python
-class HealthMonitor:
-    def collect_metrics(self) -> HealthMetrics:
-        return HealthMetrics(
-            cache_performance=self.cache_manager.get_metrics(),
-            memory_usage=self.get_memory_usage(),
-            request_metrics=self.get_request_metrics(),
-            instance_status=self.instance_tracker.get_status()
-        )
-```
-
-### Structured Logging
-
-```python
-# Consistent logging structure
-logger.info(
-    "Request processed",
-    extra={
-        "request_id": request.id,
-        "tool_name": request.tool,
-        "duration_ms": duration,
-        "cache_hit": cache_hit,
-        "zim_file": zim_file_path
-    }
-)
-```
-
-## Multi-Instance Management
-
-### Instance Tracking
-
-```python
-class InstanceTracker:
-    def register_instance(self) -> InstanceInfo:
-        instance = InstanceInfo(
-            pid=os.getpid(),
-            config_hash=self.config.get_hash(),
-            start_time=datetime.now(),
-            directories=self.config.allowed_directories
-        )
-        self.save_instance_file(instance)
-        return instance
-```
-
-### Conflict Detection
-
-```python
-def detect_conflicts(self) -> List[Conflict]:
-    conflicts = []
-    active_instances = self.get_active_instances()
-
-    for instance in active_instances:
-        if self.has_config_conflict(instance):
-            conflicts.append(ConfigConflict(instance))
-
-        if self.has_directory_conflict(instance):
-            conflicts.append(DirectoryConflict(instance))
-
-    return conflicts
-```
-
-## Testing Architecture
-
-### Test Structure
-
-```
-tests/
-├── unit/                # Unit tests with mocks
-├── integration/         # Integration tests with real ZIM files
-├── security/           # Security and validation tests
-├── performance/        # Performance and load tests
-├── fixtures/           # Test data and fixtures
-└── conftest.py         # Pytest configuration
-```
-
-### Test Categories
-
-1. **Unit Tests**: Fast, isolated component testing
-2. **Integration Tests**: End-to-end functionality with real ZIM files
-3. **Security Tests**: Path traversal and input validation
-4. **Performance Tests**: Cache performance and resource usage
-
-## Scalability Considerations
-
-### Horizontal Scaling
-
-- **Multi-instance support**: Conflict detection and resolution
-- **Load balancing**: Multiple server instances
-- **Shared caching**: Future Redis integration
-
-### Vertical Scaling
-
-- **Memory optimization**: Efficient cache management
-- **CPU optimization**: Asynchronous processing
-- **I/O optimization**: Smart file access patterns
+For deployment specifics see [HTTP and Docker Deployment](HTTP-and-Docker-Deployment).
 
 ---
 
-**Want to contribute?** Check the [Contributing Guidelines](https://github.com/cameronrye/openzim-mcp/blob/main/CONTRIBUTING.md) for development setup and coding standards.
+**Tuning?** [Performance Optimization Guide](Performance-Optimization-Guide). **Security model?** [Security Best Practices](Security-Best-Practices).

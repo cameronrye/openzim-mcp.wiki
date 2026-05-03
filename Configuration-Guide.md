@@ -1,505 +1,299 @@
 # Configuration Guide
 
-Advanced configuration options and environment variables for OpenZIM MCP.
+Every supported environment variable, CLI flag, and configuration field for OpenZIM MCP v1.0.0.
 
-## Overview
+> **Source of truth:** [openzim_mcp/config.py](https://github.com/cameronrye/openzim-mcp/blob/main/openzim_mcp/config.py) and [openzim_mcp/defaults.py](https://github.com/cameronrye/openzim-mcp/blob/main/openzim_mcp/defaults.py). If this page disagrees with code, code wins — please file an issue.
 
-OpenZIM MCP supports extensive configuration through environment variables, allowing you to customize behavior for different deployment scenarios.
+## How configuration is loaded
 
-## Configuration Methods
+OpenZIM MCP is a [pydantic-settings](https://docs.pydantic.dev/latest/concepts/pydantic_settings/) `BaseSettings` model. Every field can be set three ways, in priority order:
 
-### Environment Variables
+1. CLI flag (where one is wired through `__main__.py` — currently `--mode`, `--transport`, `--host`, `--port`)
+2. Environment variable, prefixed with `OPENZIM_MCP_`
+3. Default value baked into [defaults.py](https://github.com/cameronrye/openzim-mcp/blob/main/openzim_mcp/defaults.py)
 
-All configuration uses the `OPENZIM_MCP_` prefix:
+Nested fields use a double-underscore separator: `OPENZIM_MCP_CACHE__MAX_SIZE`, `OPENZIM_MCP_RATE_LIMIT__BURST_SIZE`, etc.
+
+A bad value raises `OpenZimMcpConfigurationError` at startup with a human-readable message — pydantic's raw `ValidationError` dump is wrapped before it reaches the operator.
+
+## Tool mode
 
 ```bash
-export OPENZIM_MCP_CACHE__ENABLED=true
-export OPENZIM_MCP_CACHE__MAX_SIZE=200
+# Default: simple — exposes one natural-language tool (zim_query)
+# Set to advanced for the full 21-tool surface
+export OPENZIM_MCP_TOOL_MODE=advanced
 ```
 
-### Configuration File (Future)
-
-Configuration file support is planned for future releases.
-
-## Tool Mode Configuration
-
-OpenZIM MCP supports two operational modes:
+Or via CLI:
 
 ```bash
-# Tool mode (default: simple)
-# Options: simple, advanced
-export OPENZIM_MCP_TOOL_MODE=simple
+openzim-mcp --mode advanced /path/to/zim/files
 ```
 
-**Simple Mode (default)**: Provides 1 intelligent tool (`zim_query`) that accepts natural language queries. Best for most LLMs and use cases.
+| Mode | Tool surface | When to use |
+|------|--------------|-------------|
+| `simple` (default) | 1 tool: `zim_query` (NL intent router) | small/local LLMs, MCP hosts that struggle with large tool catalogs |
+| `advanced` | 21 specialized tools (see [API Reference](API-Reference)) | hosts that handle a large tool surface, scripting, fine-grained control |
 
-**Advanced Mode**: Exposes all 15 specialized MCP tools for maximum control. Useful when you need fine-grained control over ZIM operations.
-
-See the [Simple Mode Guide](../docs/SIMPLE_MODE_GUIDE.md) for detailed information about the differences between modes.
-
-## Cache Configuration
-
-### Basic Cache Settings
+## Transport
 
 ```bash
-# Enable/disable caching (default: true)
-export OPENZIM_MCP_CACHE__ENABLED=true
-
-# Maximum cache entries (default: 100)
-export OPENZIM_MCP_CACHE__MAX_SIZE=200
-
-# Cache TTL in seconds (default: 3600 = 1 hour)
-export OPENZIM_MCP_CACHE__TTL_SECONDS=7200
+# Default: stdio (no network)
+# Other values: http (streamable HTTP), sse (legacy, localhost-only)
+export OPENZIM_MCP_TRANSPORT=http
+export OPENZIM_MCP_HOST=127.0.0.1            # default 127.0.0.1
+export OPENZIM_MCP_PORT=8000                 # default 8000
+export OPENZIM_MCP_AUTH_TOKEN='openssl rand -hex 32'  # required for non-localhost
+export OPENZIM_MCP_CORS_ORIGINS='["https://app.example"]'  # JSON list; "*" rejected
 ```
 
-### Cache Performance Tuning
+| Field | Env var | Default | Notes |
+|-------|---------|---------|-------|
+| `transport` | `OPENZIM_MCP_TRANSPORT` | `stdio` | One of `stdio`/`http`/`sse`. `sse` has no auth middleware and is loopback-only. |
+| `host` | `OPENZIM_MCP_HOST` | `127.0.0.1` | Bind address. Non-loopback hosts require `auth_token` for `http`; `sse` always rejects non-loopback. |
+| `port` | `OPENZIM_MCP_PORT` | `8000` | 1-65535. |
+| `auth_token` | `OPENZIM_MCP_AUTH_TOKEN` | unset | Bearer token for streamable HTTP. Stored as `SecretStr`; never logged. **Set via env only — never put it in a file.** |
+| `cors_origins` | `OPENZIM_MCP_CORS_ORIGINS` | `[]` | JSON list of allowed origins. Wildcard `"*"` is rejected at startup (whitespace-padded `" * "` too). |
 
-**For Development**:
+**Safe-default startup check** — the server *refuses* to bind if either:
+
+- `transport=http` + non-loopback host + no `auth_token` → `OpenZimMcpConfigurationError: HTTP transport bound to {host} requires authentication.`
+- `transport=sse` + non-loopback host → `OpenZimMcpConfigurationError: SSE transport bound to {host} is not allowed.`
+
+For full HTTP deployment guidance see [HTTP and Docker Deployment](HTTP-and-Docker-Deployment).
+
+## Resource subscriptions
+
+Polling-based mtime watcher that emits `notifications/resources/updated` to subscribed clients when allowed directories change or `.zim` files are replaced.
 
 ```bash
-export OPENZIM_MCP_CACHE__MAX_SIZE=50
-export OPENZIM_MCP_CACHE__TTL_SECONDS=1800  # 30 minutes
+export OPENZIM_MCP_SUBSCRIPTIONS_ENABLED=true        # default true
+export OPENZIM_MCP_WATCH_INTERVAL_SECONDS=5          # default 5, range 1-60
 ```
 
-**For Production**:
+Setting `OPENZIM_MCP_SUBSCRIPTIONS_ENABLED=false` skips the polling task entirely; subscribe calls succeed but never fire updates. Tune `OPENZIM_MCP_WATCH_INTERVAL_SECONDS` upward for low-priority watching, downward for sub-second freshness.
+
+## Cache
+
+Single LRU+TTL cache shared by all tools and the smart-retrieval path-mapping store.
 
 ```bash
-export OPENZIM_MCP_CACHE__MAX_SIZE=500
-export OPENZIM_MCP_CACHE__TTL_SECONDS=14400  # 4 hours
+export OPENZIM_MCP_CACHE__ENABLED=true         # default true
+export OPENZIM_MCP_CACHE__MAX_SIZE=100         # default 100, range 1-10000
+export OPENZIM_MCP_CACHE__TTL_SECONDS=3600     # default 3600, range 60-86400
+export OPENZIM_MCP_CACHE__PERSISTENCE_ENABLED=false              # default false
+export OPENZIM_MCP_CACHE__PERSISTENCE_PATH="$HOME/.cache/openzim-mcp"  # default
 ```
 
-**For High-Memory Systems**:
+| Field | Default | Range |
+|-------|---------|-------|
+| `cache.enabled` | `true` | bool |
+| `cache.max_size` | `100` | 1-10000 |
+| `cache.ttl_seconds` | `3600` | 60-86400 (1 min - 24 h) |
+| `cache.persistence_enabled` | `false` | bool |
+| `cache.persistence_path` | `~/.cache/openzim-mcp` | normalized to absolute path; falls in a predictable location even when CWD is unpredictable (containers, systemd) |
+
+Cache stats surface inside `get_server_health` under `cache_performance` — there are no explicit `warm_cache`/`cache_stats`/`cache_clear` tools (removed in v1.0; restart the server to flush).
+
+> **Persistence note:** when `persistence_enabled=true`, `cache.set()` validates that the value is JSON-serializable at write time and raises `OpenZimMcpValidationError` if not (no silent `str()` coercion). Internal callers always pass JSON-safe values (strings, dicts, lists, numbers, bools), so this only matters if you've patched in a custom caller that stashes a `Path`, `datetime`, or other non-JSON object. Pure in-memory caches (persistence off) still accept arbitrary Python objects.
+
+## Content
 
 ```bash
-export OPENZIM_MCP_CACHE__MAX_SIZE=1000
-export OPENZIM_MCP_CACHE__TTL_SECONDS=28800  # 8 hours
+export OPENZIM_MCP_CONTENT__MAX_CONTENT_LENGTH=100000   # default 100000, min 100
+export OPENZIM_MCP_CONTENT__SNIPPET_LENGTH=1000         # default 1000, min 100
+export OPENZIM_MCP_CONTENT__DEFAULT_SEARCH_LIMIT=10     # default 10, range 1-100
 ```
 
-## Content Configuration
+`get_zim_entry` requires `max_content_length >= 100` (lower values are rejected with a parameter-validation error).
 
-### Content Length Limits
+## Logging
 
 ```bash
-# Maximum content length for get_zim_entry (default: 100000)
-export OPENZIM_MCP_CONTENT__MAX_CONTENT_LENGTH=200000
-
-# Maximum snippet length for search results (default: 1000)
-export OPENZIM_MCP_CONTENT__SNIPPET_LENGTH=2000
-
-# Default search result limit (default: 10)
-export OPENZIM_MCP_CONTENT__DEFAULT_SEARCH_LIMIT=20
+export OPENZIM_MCP_LOGGING__LEVEL=INFO              # default INFO; one of DEBUG/INFO/WARNING/ERROR/CRITICAL
+export OPENZIM_MCP_LOGGING__FORMAT="%(asctime)s - %(name)s - %(levelname)s - %(message)s"  # default
 ```
 
-### Content Processing
+Only `level` and `format` are configurable — there is no separate JSON-mode toggle. To emit JSON, supply a JSON `format` string (or wrap stdout with a JSON-converting handler in your deployment).
+
+## Rate limiting
+
+Token-bucket limiter; global + per-operation acquire is atomic (one pass, no transient over-consumption).
 
 ```bash
-# Enable HTML to text conversion (default: true)
-export OPENZIM_MCP_CONTENT__CONVERT_HTML=true
-
-# Preserve formatting in text conversion (default: true)
-export OPENZIM_MCP_CONTENT__PRESERVE_FORMATTING=true
+export OPENZIM_MCP_RATE_LIMIT__ENABLED=true                # default true
+export OPENZIM_MCP_RATE_LIMIT__REQUESTS_PER_SECOND=10.0    # default 10.0
+export OPENZIM_MCP_RATE_LIMIT__BURST_SIZE=20               # default 20, max 1000
+# Per-operation limits (nested dict, JSON):
+export OPENZIM_MCP_RATE_LIMIT__PER_OPERATION_LIMITS='{"search": {"requests_per_second": 4, "burst_size": 8}}'
 ```
 
-## Logging Configuration
+Per-operation cost defaults (from `defaults.RATE_LIMIT_COSTS`):
 
-### Log Levels
+| Operation | Cost |
+|-----------|------|
+| `search`, `search_with_filters`, `find_entry_by_title`, `get_related_articles` | 2 |
+| `get_binary_entry` | 3 |
+| `get_entry`, `get_zim_entries`, `browse_namespace`, `get_metadata`, `get_structure`, `suggestions` | 1 |
+| (default) | 1 |
+
+`get_zim_entries` charges per-entry cost so a batch of 50 doesn't trivially bypass per-second limits.
+
+## Server identity
 
 ```bash
-# Logging level (default: INFO)
-# Options: DEBUG, INFO, WARNING, ERROR, CRITICAL
-export OPENZIM_MCP_LOGGING__LEVEL=DEBUG
-
-# Log format (default: structured format)
-export OPENZIM_MCP_LOGGING__FORMAT="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-
-# Enable JSON logging (default: false)
-export OPENZIM_MCP_LOGGING__JSON=true
+export OPENZIM_MCP_SERVER_NAME=openzim-mcp     # default openzim-mcp; reported in serverInfo
 ```
 
-### Development Logging
+`serverInfo.version` always reports openzim-mcp's installed version (read from `importlib.metadata`), no longer the FastMCP SDK default.
+
+## Allowed directories
+
+ZIM file directories. Pass on the CLI:
 
 ```bash
-export OPENZIM_MCP_LOGGING__LEVEL=DEBUG
-export OPENZIM_MCP_LOGGING__FORMAT="%(levelname)s: %(message)s"
+openzim-mcp /srv/zim /home/user/zim-files
 ```
 
-### Production Logging
+At least one directory is required; each is canonicalized (resolves symlinks and `..`) and verified to exist and be a directory at startup. Paths in MCP error responses are redacted to a `...filename.zim` form so the canonical layout is never leaked.
+
+## Complete reference table
+
+| Field | Env var | Default | Notes |
+|-------|---------|---------|-------|
+| `tool_mode` | `OPENZIM_MCP_TOOL_MODE` | `simple` | `simple` or `advanced` |
+| `server_name` | `OPENZIM_MCP_SERVER_NAME` | `openzim-mcp` | reported in serverInfo |
+| `transport` | `OPENZIM_MCP_TRANSPORT` | `stdio` | `stdio`/`http`/`sse` |
+| `host` | `OPENZIM_MCP_HOST` | `127.0.0.1` | non-loopback requires auth (http) or refuses (sse) |
+| `port` | `OPENZIM_MCP_PORT` | `8000` | 1-65535 |
+| `auth_token` | `OPENZIM_MCP_AUTH_TOKEN` | unset | `SecretStr`, never logged, env-only |
+| `cors_origins` | `OPENZIM_MCP_CORS_ORIGINS` | `[]` | JSON list; `*` rejected |
+| `subscriptions_enabled` | `OPENZIM_MCP_SUBSCRIPTIONS_ENABLED` | `true` | watcher master switch |
+| `watch_interval_seconds` | `OPENZIM_MCP_WATCH_INTERVAL_SECONDS` | `5` | 1-60 |
+| `cache.enabled` | `OPENZIM_MCP_CACHE__ENABLED` | `true` | bool |
+| `cache.max_size` | `OPENZIM_MCP_CACHE__MAX_SIZE` | `100` | 1-10000 |
+| `cache.ttl_seconds` | `OPENZIM_MCP_CACHE__TTL_SECONDS` | `3600` | 60-86400 |
+| `cache.persistence_enabled` | `OPENZIM_MCP_CACHE__PERSISTENCE_ENABLED` | `false` | bool |
+| `cache.persistence_path` | `OPENZIM_MCP_CACHE__PERSISTENCE_PATH` | `~/.cache/openzim-mcp` | normalized absolute |
+| `content.max_content_length` | `OPENZIM_MCP_CONTENT__MAX_CONTENT_LENGTH` | `100000` | min 100 |
+| `content.snippet_length` | `OPENZIM_MCP_CONTENT__SNIPPET_LENGTH` | `1000` | min 100 |
+| `content.default_search_limit` | `OPENZIM_MCP_CONTENT__DEFAULT_SEARCH_LIMIT` | `10` | 1-100 |
+| `logging.level` | `OPENZIM_MCP_LOGGING__LEVEL` | `INFO` | DEBUG/INFO/WARNING/ERROR/CRITICAL |
+| `logging.format` | `OPENZIM_MCP_LOGGING__FORMAT` | structured | format string |
+| `rate_limit.enabled` | `OPENZIM_MCP_RATE_LIMIT__ENABLED` | `true` | bool |
+| `rate_limit.requests_per_second` | `OPENZIM_MCP_RATE_LIMIT__REQUESTS_PER_SECOND` | `10.0` | positive float |
+| `rate_limit.burst_size` | `OPENZIM_MCP_RATE_LIMIT__BURST_SIZE` | `20` | 1-1000 |
+| `rate_limit.per_operation_limits` | `OPENZIM_MCP_RATE_LIMIT__PER_OPERATION_LIMITS` | `{}` | nested JSON dict |
+
+## Profiles
+
+### Local development (stdio)
 
 ```bash
-export OPENZIM_MCP_LOGGING__LEVEL=INFO
-export OPENZIM_MCP_LOGGING__JSON=true
-export OPENZIM_MCP_LOGGING__FORMAT="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-```
-
-## Server Configuration
-
-### Server Identity
-
-```bash
-# Server instance name (default: openzim-mcp)
-export OPENZIM_MCP_SERVER_NAME=my_openzim_server
-
-# Server description (optional)
-export OPENZIM_MCP_SERVER_DESCRIPTION="Production OpenZIM MCP Server"
-```
-
-### Performance Settings
-
-```bash
-# Enable performance monitoring (default: true)
-export OPENZIM_MCP_SERVER__ENABLE_MONITORING=true
-
-# Request timeout in seconds (default: 30)
-export OPENZIM_MCP_SERVER__REQUEST_TIMEOUT=60
-
-# Maximum concurrent operations (default: 10)
-export OPENZIM_MCP_SERVER__MAX_CONCURRENT=20
-```
-
-## Security Configuration
-
-### Path Security
-
-```bash
-# Enable strict path validation (default: true)
-export OPENZIM_MCP_SECURITY__STRICT_PATHS=true
-
-# Maximum path depth (default: 10)
-export OPENZIM_MCP_SECURITY__MAX_PATH_DEPTH=15
-
-# Allowed file extensions (default: .zim)
-export OPENZIM_MCP_SECURITY__ALLOWED_EXTENSIONS=".zim,.zimaa"
-```
-
-### Input Validation
-
-```bash
-# Maximum query length (default: 1000)
-export OPENZIM_MCP_SECURITY__MAX_QUERY_LENGTH=2000
-
-# Enable input sanitization (default: true)
-export OPENZIM_MCP_SECURITY__SANITIZE_INPUT=true
-```
-
-## Instance Management
-
-### Multi-Instance Settings
-
-```bash
-# Enable instance tracking (default: true)
-export OPENZIM_MCP_INSTANCE__TRACKING_ENABLED=true
-
-# Instance file directory (default: ~/.openzim_mcp_instances)
-export OPENZIM_MCP_INSTANCE__TRACKING_DIR="/var/lib/openzim_mcp"
-
-# Conflict detection sensitivity (default: strict)
-# Options: strict, moderate, relaxed
-export OPENZIM_MCP_INSTANCE__CONFLICT_DETECTION=moderate
-
-# Heartbeat interval in seconds (default: 60)
-export OPENZIM_MCP_INSTANCE__HEARTBEAT_INTERVAL=30
-
-# Instance cleanup interval in seconds (default: 300)
-export OPENZIM_MCP_INSTANCE__CLEANUP_INTERVAL=600
-
-# Maximum stale instance age in seconds (default: 3600)
-export OPENZIM_MCP_INSTANCE__MAX_STALE_AGE=7200
-```
-
-### Instance Tracking Profiles
-
-**Production Environment**:
-
-```bash
-export OPENZIM_MCP_INSTANCE__TRACKING_ENABLED=true
-export OPENZIM_MCP_INSTANCE__CONFLICT_DETECTION=strict
-export OPENZIM_MCP_INSTANCE__HEARTBEAT_INTERVAL=60
-export OPENZIM_MCP_INSTANCE__CLEANUP_INTERVAL=300
-```
-
-**Development Environment**:
-
-```bash
-export OPENZIM_MCP_INSTANCE__TRACKING_ENABLED=true
-export OPENZIM_MCP_INSTANCE__CONFLICT_DETECTION=relaxed
-export OPENZIM_MCP_INSTANCE__HEARTBEAT_INTERVAL=120
-export OPENZIM_MCP_INSTANCE__CLEANUP_INTERVAL=600
-```
-
-**High-Availability Environment**:
-
-```bash
-export OPENZIM_MCP_INSTANCE__TRACKING_ENABLED=true
-export OPENZIM_MCP_INSTANCE__CONFLICT_DETECTION=strict
-export OPENZIM_MCP_INSTANCE__HEARTBEAT_INTERVAL=30
-export OPENZIM_MCP_INSTANCE__CLEANUP_INTERVAL=120
-export OPENZIM_MCP_INSTANCE__MAX_STALE_AGE=1800
-```
-
-## Smart Retrieval Configuration
-
-### Smart Retrieval Settings
-
-```bash
-# Enable/disable smart retrieval (default: true)
-export OPENZIM_MCP_SMART_RETRIEVAL__ENABLED=true
-
-# Path mapping cache size (default: 1000)
-export OPENZIM_MCP_SMART_RETRIEVAL__CACHE_SIZE=2000
-
-# Cache TTL in seconds (default: 3600)
-export OPENZIM_MCP_SMART_RETRIEVAL__CACHE_TTL=7200
-
-# Fallback search limit (default: 10)
-export OPENZIM_MCP_SMART_RETRIEVAL__SEARCH_LIMIT=20
-
-# Minimum confidence threshold (default: 0.7)
-export OPENZIM_MCP_SMART_RETRIEVAL__MIN_CONFIDENCE=0.8
-
-# Enable pattern learning (default: true)
-export OPENZIM_MCP_SMART_RETRIEVAL__PATTERN_LEARNING=true
-
-# Maximum fallback attempts (default: 5)
-export OPENZIM_MCP_SMART_RETRIEVAL__MAX_ATTEMPTS=10
-```
-
-### Smart Retrieval Profiles
-
-**High-Performance Profile**:
-
-```bash
-export OPENZIM_MCP_SMART_RETRIEVAL__CACHE_SIZE=5000
-export OPENZIM_MCP_SMART_RETRIEVAL__CACHE_TTL=14400
-export OPENZIM_MCP_SMART_RETRIEVAL__SEARCH_LIMIT=50
-export OPENZIM_MCP_SMART_RETRIEVAL__MIN_CONFIDENCE=0.6
-export OPENZIM_MCP_SMART_RETRIEVAL__MAX_ATTEMPTS=15
-```
-
-**Memory-Constrained Profile**:
-
-```bash
-export OPENZIM_MCP_SMART_RETRIEVAL__CACHE_SIZE=500
-export OPENZIM_MCP_SMART_RETRIEVAL__CACHE_TTL=1800
-export OPENZIM_MCP_SMART_RETRIEVAL__SEARCH_LIMIT=5
-export OPENZIM_MCP_SMART_RETRIEVAL__MIN_CONFIDENCE=0.8
-export OPENZIM_MCP_SMART_RETRIEVAL__MAX_ATTEMPTS=3
-```
-
-**Development Profile**:
-
-```bash
-export OPENZIM_MCP_SMART_RETRIEVAL__CACHE_SIZE=1000
-export OPENZIM_MCP_SMART_RETRIEVAL__CACHE_TTL=3600
-export OPENZIM_MCP_SMART_RETRIEVAL__SEARCH_LIMIT=15
-export OPENZIM_MCP_SMART_RETRIEVAL__MIN_CONFIDENCE=0.7
-export OPENZIM_MCP_SMART_RETRIEVAL__PATTERN_LEARNING=true
-```
-
-## Complete Configuration Reference
-
-| Setting | Default | Description | Valid Values |
-|---------|---------|-------------|--------------|
-| **Tool Mode** |
-| `TOOL_MODE` | `simple` | Tool operation mode | `simple`, `advanced` |
-| **Cache Settings** |
-| `CACHE__ENABLED` | `true` | Enable caching | `true`, `false` |
-| `CACHE__MAX_SIZE` | `100` | Max cache entries | `1-10000` |
-| `CACHE__TTL_SECONDS` | `3600` | Cache TTL | `60-86400` |
-| **Content Settings** |
-| `CONTENT__MAX_CONTENT_LENGTH` | `100000` | Max content length | `1000-1000000` |
-| `CONTENT__SNIPPET_LENGTH` | `1000` | Max snippet length | `100-10000` |
-| `CONTENT__DEFAULT_SEARCH_LIMIT` | `10` | Default search limit | `1-100` |
-| `CONTENT__CONVERT_HTML` | `true` | Convert HTML to text | `true`, `false` |
-| `CONTENT__PRESERVE_FORMATTING` | `true` | Preserve text formatting | `true`, `false` |
-| **Logging Settings** |
-| `LOGGING__LEVEL` | `INFO` | Log level | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` |
-| `LOGGING__JSON` | `false` | JSON log format | `true`, `false` |
-| `LOGGING__FORMAT` | (structured) | Log message format | Any valid format string |
-| **Server Settings** |
-| `SERVER_NAME` | `openzim-mcp` | Server instance name | Any string |
-| `SERVER_DESCRIPTION` | (empty) | Server description | Any string |
-| `SERVER__ENABLE_MONITORING` | `true` | Enable monitoring | `true`, `false` |
-| `SERVER__REQUEST_TIMEOUT` | `30` | Request timeout (sec) | `5-300` |
-| `SERVER__MAX_CONCURRENT` | `10` | Max concurrent ops | `1-100` |
-| **Security Settings** |
-| `SECURITY__STRICT_PATHS` | `true` | Strict path validation | `true`, `false` |
-| `SECURITY__MAX_PATH_DEPTH` | `10` | Max path depth | `1-50` |
-| `SECURITY__ALLOWED_EXTENSIONS` | `.zim` | Allowed file extensions | Comma-separated list |
-| `SECURITY__MAX_QUERY_LENGTH` | `1000` | Max query length | `10-10000` |
-| `SECURITY__SANITIZE_INPUT` | `true` | Input sanitization | `true`, `false` |
-| **Instance Settings** |
-| `INSTANCE__TRACKING_ENABLED` | `true` | Instance tracking | `true`, `false` |
-| `INSTANCE__TRACKING_DIR` | `~/.openzim_mcp_instances` | Tracking directory | Any valid path |
-| `INSTANCE__CONFLICT_DETECTION` | `strict` | Conflict detection | `strict`, `moderate`, `relaxed` |
-| `INSTANCE__HEARTBEAT_INTERVAL` | `60` | Heartbeat interval (sec) | `30-300` |
-| `INSTANCE__CLEANUP_INTERVAL` | `300` | Cleanup interval (sec) | `60-3600` |
-| `INSTANCE__MAX_STALE_AGE` | `3600` | Max stale age (sec) | `300-86400` |
-| **Smart Retrieval Settings** |
-| `SMART_RETRIEVAL__ENABLED` | `true` | Enable smart retrieval | `true`, `false` |
-| `SMART_RETRIEVAL__CACHE_SIZE` | `1000` | Path cache size | `100-10000` |
-| `SMART_RETRIEVAL__CACHE_TTL` | `3600` | Cache TTL (sec) | `300-86400` |
-| `SMART_RETRIEVAL__SEARCH_LIMIT` | `10` | Fallback search limit | `1-100` |
-| `SMART_RETRIEVAL__MIN_CONFIDENCE` | `0.7` | Min confidence threshold | `0.1-1.0` |
-| `SMART_RETRIEVAL__PATTERN_LEARNING` | `true` | Enable pattern learning | `true`, `false` |
-| `SMART_RETRIEVAL__MAX_ATTEMPTS` | `5` | Max fallback attempts | `1-20` |
-
-## Configuration Profiles
-
-### Development Profile
-
-```bash
-# Development configuration
 export OPENZIM_MCP_LOGGING__LEVEL=DEBUG
 export OPENZIM_MCP_CACHE__MAX_SIZE=50
 export OPENZIM_MCP_CACHE__TTL_SECONDS=1800
-export OPENZIM_MCP_CONTENT__DEFAULT_SEARCH_LIMIT=5
-export OPENZIM_MCP_SERVER__REQUEST_TIMEOUT=60
+openzim-mcp ~/zim-files
 ```
 
-### Production Profile
+### Production stdio (e.g. behind a desktop MCP host)
 
 ```bash
-# Production configuration
 export OPENZIM_MCP_LOGGING__LEVEL=INFO
-export OPENZIM_MCP_LOGGING__JSON=true
 export OPENZIM_MCP_CACHE__MAX_SIZE=500
 export OPENZIM_MCP_CACHE__TTL_SECONDS=14400
+export OPENZIM_MCP_CACHE__PERSISTENCE_ENABLED=true
 export OPENZIM_MCP_CONTENT__MAX_CONTENT_LENGTH=200000
-export OPENZIM_MCP_SERVER__MAX_CONCURRENT=20
-export OPENZIM_MCP_SECURITY__STRICT_PATHS=true
+openzim-mcp /srv/zim
 ```
 
-### High-Performance Profile
+### Production HTTP service
 
 ```bash
-# High-performance configuration
-export OPENZIM_MCP_CACHE__MAX_SIZE=1000
-export OPENZIM_MCP_CACHE__TTL_SECONDS=28800
-export OPENZIM_MCP_CONTENT__DEFAULT_SEARCH_LIMIT=50
-export OPENZIM_MCP_SERVER__MAX_CONCURRENT=50
-export OPENZIM_MCP_SERVER__REQUEST_TIMEOUT=120
+export OPENZIM_MCP_TRANSPORT=http
+export OPENZIM_MCP_HOST=127.0.0.1
+export OPENZIM_MCP_PORT=8000
+export OPENZIM_MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
+export OPENZIM_MCP_CORS_ORIGINS='["https://app.example.com"]'
+export OPENZIM_MCP_LOGGING__LEVEL=INFO
+export OPENZIM_MCP_CACHE__MAX_SIZE=500
+export OPENZIM_MCP_CACHE__PERSISTENCE_ENABLED=true
+export OPENZIM_MCP_RATE_LIMIT__REQUESTS_PER_SECOND=20
+export OPENZIM_MCP_RATE_LIMIT__BURST_SIZE=40
+openzim-mcp --transport http /srv/zim
 ```
 
-### Memory-Constrained Profile
+Front it with a TLS-terminating reverse proxy (Caddy, nginx, traefik) — there is no built-in TLS.
+
+### Memory-constrained (e.g. small VPS, RPi)
 
 ```bash
-# Memory-constrained configuration
 export OPENZIM_MCP_CACHE__MAX_SIZE=25
 export OPENZIM_MCP_CACHE__TTL_SECONDS=900
 export OPENZIM_MCP_CONTENT__MAX_CONTENT_LENGTH=50000
 export OPENZIM_MCP_CONTENT__SNIPPET_LENGTH=500
-export OPENZIM_MCP_SERVER__MAX_CONCURRENT=5
+export OPENZIM_MCP_WATCH_INTERVAL_SECONDS=30
+openzim-mcp ~/zim-files
 ```
 
-## Configuration Management
+## Validating configuration
 
-### Setting Configuration
+There is no offline `--validate` flag. Two options:
 
-**Linux/macOS**:
+1. **Start the server with stdio.** Bad config raises `OpenZimMcpConfigurationError` immediately. The error message names the offending field.
+2. **Call `get_server_configuration` from your MCP client.** Returns the resolved configuration (with `server_pid` redacted) plus a `diagnostics` block listing warnings and recommendations.
+
+```text
+"Show the current server configuration"
+```
+
+The response includes:
+
+- `configuration` — resolved values (no secrets)
+- `diagnostics.validation_status` — `valid` / `warnings` / `errors`
+- `diagnostics.warnings` — soft issues (e.g. cache size unusually small)
+- `diagnostics.recommendations` — tuning suggestions
+
+## Setting environment variables
+
+**Linux / macOS:**
 
 ```bash
-# Set in shell profile (.bashrc, .zshrc, etc.)
 echo 'export OPENZIM_MCP_CACHE__MAX_SIZE=200' >> ~/.bashrc
 source ~/.bashrc
 ```
 
-**Windows**:
+**Windows (PowerShell):**
 
 ```powershell
-# Set environment variable
 $env:OPENZIM_MCP_CACHE__MAX_SIZE = "200"
-
-# Or set permanently
 [Environment]::SetEnvironmentVariable("OPENZIM_MCP_CACHE__MAX_SIZE", "200", "User")
 ```
 
-### Configuration Scripts
+**systemd unit:**
 
-Create configuration scripts for different environments:
-
-**config-dev.sh**:
-
-```bash
-#!/bin/bash
-export OPENZIM_MCP_LOGGING__LEVEL=DEBUG
-export OPENZIM_MCP_CACHE__MAX_SIZE=50
-# ... other dev settings
+```ini
+[Service]
+Environment=OPENZIM_MCP_TRANSPORT=http
+Environment=OPENZIM_MCP_HOST=127.0.0.1
+EnvironmentFile=/etc/openzim-mcp/secrets.env   # OPENZIM_MCP_AUTH_TOKEN here
+ExecStart=/usr/local/bin/openzim-mcp /srv/zim
 ```
 
-**config-prod.sh**:
+**Docker:** see [HTTP and Docker Deployment](HTTP-and-Docker-Deployment).
 
-```bash
-#!/bin/bash
-export OPENZIM_MCP_LOGGING__LEVEL=INFO
-export OPENZIM_MCP_CACHE__MAX_SIZE=500
-# ... other prod settings
-```
+## Removed in v1.0
 
-Usage:
+The following env-var namespaces appeared in pre-1.0 documentation and **do not exist** in the codebase. If something tells you to set them, the source is stale:
 
-```bash
-source config-dev.sh
-
-# Standard installation
-openzim-mcp /path/to/zim/files
-
-# Development installation
-uv run python -m openzim_mcp /path/to/zim/files
-```
-
-## Monitoring Configuration
-
-### Health Check Settings
-
-```bash
-# Enable detailed health checks (default: true)
-export OPENZIM_MCP_MONITORING__DETAILED_HEALTH=true
-
-# Health check interval in seconds (default: 60)
-export OPENZIM_MCP_MONITORING__HEALTH_INTERVAL=30
-
-# Enable performance metrics (default: true)
-export OPENZIM_MCP_MONITORING__PERFORMANCE_METRICS=true
-```
-
-### Metrics Collection
-
-```bash
-# Enable cache metrics (default: true)
-export OPENZIM_MCP_METRICS__CACHE_ENABLED=true
-
-# Enable request metrics (default: true)
-export OPENZIM_MCP_METRICS__REQUESTS_ENABLED=true
-
-# Metrics retention period in seconds (default: 3600)
-export OPENZIM_MCP_METRICS__RETENTION_PERIOD=7200
-```
-
-## Configuration Validation
-
-### Validate Configuration
-
-Use the server diagnostics to validate your configuration:
-
-```bash
-# In your MCP client:
-"Diagnose the server state and validate configuration"
-```
-
-This will check for:
-
-- Invalid configuration values
-- Conflicting settings
-- Performance recommendations
-- Security warnings
-
-### Common Validation Issues
-
-1. **Cache size too large**: May cause memory issues
-2. **TTL too short**: Reduces cache effectiveness
-3. **Content length too high**: May cause timeouts
-4. **Concurrent operations too high**: May overwhelm system
+- `OPENZIM_MCP_INSTANCE__*` — multi-instance conflict tracking was removed entirely.
+- `OPENZIM_MCP_SECURITY__*` — there is no `SecurityConfig`. Path validation, input sanitization, and limits are all controlled by the values listed above.
+- `OPENZIM_MCP_SMART_RETRIEVAL__*` — smart retrieval shares the global cache; there are no dedicated knobs.
+- `OPENZIM_MCP_METRICS__*` and `OPENZIM_MCP_MONITORING__*` — no first-party metrics endpoint; use `/healthz`, `/readyz`, and `get_server_health` instead.
+- `OPENZIM_MCP_SERVER__MAX_CONCURRENT`, `OPENZIM_MCP_SERVER__REQUEST_TIMEOUT`, `OPENZIM_MCP_SERVER_DESCRIPTION`, `OPENZIM_MCP_SERVER__ENABLE_MONITORING` — never existed.
+- `OPENZIM_MCP_CONTENT__CONVERT_HTML`, `OPENZIM_MCP_CONTENT__PRESERVE_FORMATTING` — content processing is unconditional.
+- `OPENZIM_MCP_LOGGING__JSON`, `OPENZIM_MCP_LOGGING__SECURITY_EVENTS` — only `level` and `format` are configurable.
 
 ---
 
-**Need help with configuration?** Check the [Performance Optimization Guide](Performance-Optimization-Guide) for tuning recommendations.
+**Tuning?** See [Performance Optimization Guide](Performance-Optimization-Guide). **Deploying over HTTP?** See [HTTP and Docker Deployment](HTTP-and-Docker-Deployment).
