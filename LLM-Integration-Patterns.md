@@ -2,6 +2,8 @@
 
 Best practices and patterns for integrating OpenZIM MCP with Large Language Models.
 
+> All code examples in this guide use the **v2.0.0 8-tool surface** (`zim_query`, `zim_search`, `zim_get`, `zim_get_section`, `zim_browse`, `zim_metadata`, `zim_links`, `zim_health`). If you're still calling the v1 22-tool surface, see the [v1 → v2 migration table](https://github.com/cameronrye/openzim-mcp/blob/main/CHANGELOG.md#migrating-from-v1x--v2-beta) for the mechanical mapping.
+
 ## Overview
 
 OpenZIM MCP is specifically designed for LLM integration, providing intelligent, structured access to offline knowledge bases. This guide covers proven patterns and best practices for maximizing effectiveness.
@@ -16,10 +18,10 @@ Start broad, then narrow down based on results.
 User: "Tell me about evolution"
 
 LLM Strategy:
-1. Search for "evolution" to get overview
-2. Get article structure to understand scope
-3. Extract specific sections based on user interest
-4. Follow related links for deeper exploration
+1. Search for "evolution" to get overview               → zim_search
+2. Get article structure to understand scope            → zim_get(view="structure")
+3. Extract specific sections based on user interest     → zim_get_section
+4. Follow related links for deeper exploration          → zim_links(direction="related")
 ```
 
 ### 2. Context-Aware Retrieval
@@ -30,10 +32,10 @@ Use article structure and metadata to provide better context.
 User: "What are the main mechanisms of evolution?"
 
 LLM Strategy:
-1. Get article structure for "Evolution"
+1. Get article structure for "Evolution"                → zim_get(view="structure")
 2. Identify "Mechanisms" section
-3. Retrieve that specific section
-4. Extract related links for detailed mechanisms
+3. Retrieve that specific section                        → zim_get_section
+4. Extract related links for detailed mechanisms         → zim_links
 ```
 
 ### 3. Smart Fallback
@@ -53,30 +55,30 @@ Leverage the smart retrieval system for robust access.
 
 ```python
 # 1. Start with broad search
-search_results = search_zim_file(
-    zim_file_path=zim_path,
+search_results = zim_search(
     query="biology",
-    limit=5
+    zim_file_path=zim_path,
+    limit=5,
 )
 
 # 2. Get detailed content for relevant results
-for result in search_results:
-    content = get_zim_entry(
+for result in search_results.results:
+    content = zim_get(
         zim_file_path=zim_path,
-        entry_path=result.path
+        entry_path=result.path,
     )
 ```
 
 ### Advanced Search with Filters
 
 ```python
-# Search within specific namespace
-filtered_results = search_with_filters(
-    zim_file_path=zim_path,
+# Search within specific namespace + content type
+filtered_results = zim_search(
     query="evolution",
-    namespace="C",  # Content articles only
+    zim_file_path=zim_path,
+    namespace="C",            # Content articles only
     content_type="text/html",
-    limit=10
+    limit=10,
 )
 ```
 
@@ -84,16 +86,42 @@ filtered_results = search_with_filters(
 
 ```python
 # Get suggestions for partial queries
-suggestions = get_search_suggestions(
+suggestions = zim_search(
+    query="bio",
     zim_file_path=zim_path,
-    partial_query="bio",
-    limit=5
+    mode="suggest",
+    limit=5,
 )
 
 # Use suggestions to refine search
-for suggestion in suggestions:
-    # Search using suggested terms
-    pass
+for suggestion in suggestions.suggestions:
+    refined = zim_search(query=suggestion, zim_file_path=zim_path)
+```
+
+### Title-First Lookup (skip search overhead)
+
+When the LLM already has a likely article title, `zim_search(mode="title")` is much cheaper than full-text search — it tries the normalized `C/<Title>` direct match first (fast path), then falls back to libzim's title-indexed suggester:
+
+```python
+hit = zim_search(
+    query="Photosynthesis",
+    zim_file_path=zim_path,
+    mode="title",
+)
+if hit.results:
+    body = zim_get(zim_file_path=zim_path, entry_path=hit.results[0].path)
+```
+
+Set `cross_file=True` to query every allowed archive at once.
+
+### Cross-Archive Search
+
+Use `cross_file=True` instead of looping over files yourself — `zim_search` queries every ZIM in the allowed dirs and merges results in one call:
+
+```python
+# One round-trip across every ZIM file in the allowed dirs
+results = zim_search(query="climate change", cross_file=True, limit=5)
+# results.per_file_results groups hits by file
 ```
 
 ## Content Retrieval Patterns
@@ -102,36 +130,59 @@ for suggestion in suggestions:
 
 ```python
 # 1. Get article structure first
-structure = get_article_structure(
+structure = zim_get(
     zim_file_path=zim_path,
-    entry_path="C/Evolution"
+    entry_path="C/Evolution",
+    view="structure",
 )
 
 # 2. Present overview to user
 overview = f"Article '{structure.title}' has {len(structure.headings)} sections"
 
-# 3. Get specific sections based on user interest
-content = get_zim_entry(
+# 3. Get specific section by ID (cheaper than full article)
+section = zim_get_section(
     zim_file_path=zim_path,
     entry_path="C/Evolution",
-    max_content_length=50000  # Adjust based on needs
+    section_id=structure.headings[1].id,
 )
+
+# 4. Or fetch the full body with a cap
+content = zim_get(
+    zim_file_path=zim_path,
+    entry_path="C/Evolution",
+    max_content_length=50000,
+)
+```
+
+### Cheap Context: Summary and TOC
+
+`zim_get(view="summary")` returns the lead paragraph(s) without loading the full body. `zim_get(view="toc")` returns a hierarchical TOC tree. Both are excellent "what's in this article?" probes before deciding to fetch the full content:
+
+```python
+toc = zim_get(zim_file_path=zim_path, entry_path=entry_path, view="toc")
+summary = zim_get(zim_file_path=zim_path, entry_path=entry_path, view="summary")
 ```
 
 ### Link-Based Exploration
 
 ```python
-# Extract links for related content
-links = extract_article_links(
+# All outbound links (internal + external + media)
+links = zim_links(
     zim_file_path=zim_path,
-    entry_path="C/Biology"
+    entry_path="C/Biology",
+    direction="outbound",
 )
 
-# Categorize and present links
-internal_links = links.internal_links
-external_links = links.external_links
-media_links = links.media_links
+# Or deduplicated outbound link-graph neighbors (replaces v1 get_related_articles)
+related = zim_links(
+    zim_file_path=zim_path,
+    entry_path="C/Biology",
+    direction="related",
+    limit=10,
+)
 ```
+
+`direction="inbound"` lands in v2.5 with the link-graph sidecar — not available in v2.0.
 
 ## User Experience Patterns
 
@@ -144,9 +195,9 @@ User: "I want to learn about biology"
 
 LLM Response:
 1. "I found several biology topics. Here are the main areas:"
-2. Present structured overview from article structure
+2. Present structured overview from zim_get(view="structure")
 3. "Which area interests you most?"
-4. Based on response, dive deeper into specific sections
+4. Based on response, dive deeper into specific sections via zim_get_section
 ```
 
 ### Research Assistant Pattern
@@ -157,10 +208,10 @@ LLM Response:
 User: "I'm writing about evolutionary mechanisms"
 
 LLM Strategy:
-1. Search for "evolutionary mechanisms"
-2. Get article structure to identify key mechanisms
-3. Extract content for each mechanism
-4. Find related articles for additional context
+1. Search for "evolutionary mechanisms"              → zim_search
+2. Get article structure to identify key mechanisms   → zim_get(view="structure")
+3. Extract content for each mechanism                → zim_get_section
+4. Find related articles for additional context      → zim_links(direction="related")
 5. Provide structured summary with sources
 ```
 
@@ -172,9 +223,9 @@ LLM Strategy:
 User: "What is natural selection?"
 
 LLM Strategy:
-1. Search for "natural selection"
-2. Get the main article content
-3. Extract definition and key points
+1. Search for "natural selection"                    → zim_search(mode="title") if confident, fulltext otherwise
+2. Get the main article content                      → zim_get
+3. Extract definition and key points                 → zim_get(view="summary") for opening paragraph
 4. Provide concise answer with option to explore further
 ```
 
@@ -184,29 +235,33 @@ LLM Strategy:
 
 ```python
 # Use appropriate content limits
-small_preview = get_zim_entry(
+small_preview = zim_get(
     zim_file_path=zim_path,
     entry_path=article_path,
-    max_content_length=5000  # For previews
+    max_content_length=5000,   # For previews
 )
 
-full_content = get_zim_entry(
+full_content = zim_get(
     zim_file_path=zim_path,
     entry_path=article_path,
-    max_content_length=100000  # For full reading
+    max_content_length=100000,  # For full reading
 )
 ```
 
-### Batch Operations
+### Batch Retrieval (HTTP-friendly)
+
+`zim_get(entry_paths=[...])` takes up to 50 entries per call with per-entry success/failure. Per-entry failures don't abort the batch — particularly valuable over HTTP transport where round-trip cost dominates:
 
 ```python
-# Get multiple related articles efficiently
-related_articles = ["C/Biology", "C/Evolution", "C/Genetics"]
-
-for article in related_articles:
-    # Process in sequence to leverage caching
-    content = get_zim_entry(zim_file_path=zim_path, entry_path=article)
+# Bare-string shape for single-archive batches
+batch = zim_get(
+    zim_file_path=zim_path,
+    entry_paths=["C/Biology", "C/Evolution", "C/Genetics"],
+)
+hits = [r for r in batch.results if r.success]
 ```
+
+Rate limiting is charged **per-entry**, not per batch — a 50-entry batch costs 50 slots.
 
 ### Cache-Friendly Patterns
 
@@ -216,7 +271,7 @@ popular_topics = ["Biology", "Physics", "Chemistry"]
 
 for topic in popular_topics:
     # These will be cached for faster subsequent access
-    search_zim_file(zim_file_path=zim_path, query=topic)
+    zim_search(query=topic, zim_file_path=zim_path)
 ```
 
 ## Specialized Use Cases
@@ -224,53 +279,54 @@ for topic in popular_topics:
 ### Educational Content Delivery
 
 ```python
-# Pattern for educational applications
 def create_lesson_plan(topic):
     # 1. Get topic overview
-    overview = search_zim_file(zim_path, topic, limit=1)
+    overview = zim_search(query=topic, zim_file_path=zim_path, limit=1)
 
     # 2. Get article structure for curriculum planning
-    structure = get_article_structure(zim_path, overview[0].path)
+    structure = zim_get(
+        zim_file_path=zim_path,
+        entry_path=overview.results[0].path,
+        view="structure",
+    )
 
-    # 3. Create progressive learning path
-    sections = structure.sections
-
-    # 4. Prepare related topics for exploration
-    links = extract_article_links(zim_path, overview[0].path)
+    # 3. Prepare related topics for exploration
+    links = zim_links(
+        zim_file_path=zim_path,
+        entry_path=overview.results[0].path,
+        direction="outbound",
+    )
 
     return {
         "overview": overview,
         "structure": structure,
-        "related_topics": links.internal_links
+        "related_topics": links.outbound_links,
     }
 ```
 
 ### Research and Analysis
 
 ```python
-# Pattern for research applications
 def research_topic(topic, depth="medium"):
     results = []
 
     # 1. Initial search
-    primary_results = search_zim_file(zim_path, topic, limit=10)
+    primary_results = zim_search(query=topic, zim_file_path=zim_path, limit=10)
 
-    # 2. Get detailed content
-    for result in primary_results:
-        content = get_zim_entry(zim_path, result.path)
-        links = extract_article_links(zim_path, result.path)
+    # 2. Get detailed content and related links
+    for result in primary_results.results:
+        content = zim_get(zim_file_path=zim_path, entry_path=result.path)
+        related = zim_links(
+            zim_file_path=zim_path,
+            entry_path=result.path,
+            direction="related",
+            limit=5,
+        )
 
         results.append({
             "content": content,
-            "related": links.internal_links[:5]  # Top 5 related
+            "related": related.related,
         })
-
-    # 3. Follow related links if deep research
-    if depth == "deep":
-        for result in results:
-            for link in result["related"]:
-                # Get related content
-                pass
 
     return results
 ```
@@ -278,50 +334,60 @@ def research_topic(topic, depth="medium"):
 ### Content Summarization
 
 ```python
-# Pattern for summarization applications
 def summarize_topic(topic):
     # 1. Get main article
-    search_results = search_zim_file(zim_path, topic, limit=1)
-    main_article = search_results[0]
+    search_results = zim_search(query=topic, zim_file_path=zim_path, limit=1)
+    main_path = search_results.results[0].path
 
-    # 2. Get article structure for key points
-    structure = get_article_structure(zim_path, main_article.path)
+    # 2. Lead-paragraph summary (cheap)
+    summary = zim_get(zim_file_path=zim_path, entry_path=main_path, view="summary")
 
-    # 3. Extract key sections
-    key_sections = [s for s in structure.sections if s.level <= 2]
+    # 3. TOC for key sections
+    toc = zim_get(zim_file_path=zim_path, entry_path=main_path, view="toc")
 
-    # 4. Get content for each key section
-    summary_content = []
-    for section in key_sections:
-        # Extract section content
-        pass
+    # 4. Extract top-level sections
+    key_sections = [s for s in toc.toc if s.level <= 2]
+
+    # 5. Pull each section by its ID
+    section_bodies = [
+        zim_get_section(
+            zim_file_path=zim_path,
+            entry_path=main_path,
+            section_id=s.id,
+        )
+        for s in key_sections
+    ]
 
     return {
-        "title": structure.title,
-        "key_points": key_sections,
-        "word_count": structure.word_count,
-        "summary": summary_content
+        "title": toc.title,
+        "summary": summary,
+        "key_sections": key_sections,
+        "section_bodies": section_bodies,
     }
 ```
 
 ## Error Handling Patterns
 
-### Graceful Degradation
+### Structured Tool Errors
 
-OpenZIM MCP tools return *strings*, not exceptions — they catch internally and render markdown error blocks. So the pattern is "look at the result", not `try/except`. And smart retrieval already handles "wrong path" cases automatically — see [Smart Retrieval System Guide](Smart-Retrieval-System-Guide).
+OpenZIM MCP v2 tools return **structured `ToolErrorPayload` objects**, not exceptions. The payload has `{status: "error", operation, message, hint?}`. Smart retrieval already handles "wrong path" cases automatically — see [Smart Retrieval System Guide](Smart-Retrieval-System-Guide).
 
 ```python
 def robust_content_access(entry_path):
-    # get_zim_entry already runs smart-retrieval fallback internally —
+    # zim_get already runs smart-retrieval fallback internally —
     # if direct access fails, it tries search-derived candidate terms.
-    result = get_zim_entry(zim_path, entry_path)
+    result = zim_get(zim_file_path=zim_path, entry_path=entry_path)
 
-    # When smart retrieval bails, the result starts with a markdown error block.
-    if result.startswith("**Operation Failed**") or result.startswith("**Parameter Validation Error**"):
-        # find_entry_by_title is the cheapest "I have a name, give me the path" fallback.
-        suggestions = json.loads(find_entry_by_title(zim_path, entry_path.split("/")[-1]))
-        if suggestions["results"]:
-            return get_zim_entry(zim_path, suggestions["results"][0]["path"])
+    # When smart retrieval bails, the result is a ToolErrorPayload dict.
+    if isinstance(result, dict) and result.get("status") == "error":
+        # Title-mode search is the cheapest "I have a name, give me the path" fallback.
+        hit = zim_search(
+            query=entry_path.split("/")[-1],
+            zim_file_path=zim_path,
+            mode="title",
+        )
+        if hit.results:
+            return zim_get(zim_file_path=zim_path, entry_path=hit.results[0].path)
         return None
 
     return result
@@ -333,15 +399,23 @@ For programmatic checks, the underlying exception class hierarchy lives in [open
 
 ```python
 def progressive_content_load(entry_path):
-    # Start with structure
-    structure = get_article_structure(zim_path, entry_path)
+    # Start with structure (cheap)
+    structure = zim_get(zim_file_path=zim_path, entry_path=entry_path, view="structure")
 
-    # Get preview
-    preview = get_zim_entry(zim_path, entry_path, max_content_length=2000)
+    # Get a preview
+    preview = zim_get(
+        zim_file_path=zim_path,
+        entry_path=entry_path,
+        max_content_length=2000,
+    )
 
     # Full content only if needed
     if user_wants_full_content:
-        full_content = get_zim_entry(zim_path, entry_path, max_content_length=100000)
+        full_content = zim_get(
+            zim_file_path=zim_path,
+            entry_path=entry_path,
+            max_content_length=100000,
+        )
         return full_content
 
     return preview
@@ -352,18 +426,16 @@ def progressive_content_load(entry_path):
 ### Performance Tracking
 
 ```python
-# Monitor cache performance — get_server_health returns a JSON STRING.
-import json
-
-health = json.loads(get_server_health())
-cache_hit_rate = health["cache_performance"]["hit_rate"]
+# zim_health returns combined server health + configuration + loaded archives
+health = zim_health()
+cache_hit_rate = health.health.cache_performance.hit_rate
 
 if cache_hit_rate < 0.7:
     # Adjust caching strategy — see Performance Optimization Guide
     pass
 ```
 
-Note `cache_performance` (not `cache`); fields are `enabled, size, max_size, ttl_seconds, hits, misses, hit_rate`. `process_id` is `[REDACTED]`.
+Note `health.cache_performance` (not `cache`); fields are `enabled, size, max_size, ttl_seconds, hits, misses, hit_rate`. `process_id` / `server_pid` are `[REDACTED]`.
 
 ### Usage Analytics
 
@@ -380,99 +452,60 @@ popular_articles = track_article_access()
 ### Do's
 
 1. **Start with search** before direct access
-2. **Use article structure** to understand content organization
-3. **Leverage caching** by reusing common queries
-4. **Handle errors gracefully** with fallback strategies
-5. **Monitor performance** and adjust limits accordingly
-6. **Use appropriate content limits** for different use cases
-7. **Extract links** for content discovery
-8. **Provide progressive disclosure** of information
+2. **Use `view="structure"` or `view="toc"`** to understand content organization cheaply
+3. **Use `view="summary"` for lead-paragraph previews** before fetching full bodies
+4. **Use `zim_get_section`** when you already have a section ID — much cheaper than fetching the whole article
+5. **Leverage caching** by reusing common queries
+6. **Handle structured tool errors** with `isinstance(result, dict) and result.get("status") == "error"`
+7. **Monitor performance** via `zim_health` and adjust limits accordingly
+8. **Use appropriate content limits** (`max_content_length`) for different use cases
+9. **Use `zim_links(direction="related")`** for content discovery
+10. **Provide progressive disclosure** of information
 
 ### Don'ts
 
-1. **Don't assume exact paths** - use smart retrieval
-2. **Don't ignore article structure** - it provides valuable context
-3. **Don't request excessive content** - use appropriate limits
-4. **Don't ignore cache performance** - monitor and optimize
-5. **Don't hardcode file paths** - make them configurable
-6. **Don't skip error handling** - always have fallbacks
-7. **Don't overwhelm users** - provide structured, digestible information
+1. **Don't assume exact paths** — use smart retrieval
+2. **Don't ignore article structure** — it provides valuable context
+3. **Don't request excessive content** — use appropriate limits
+4. **Don't ignore cache performance** — monitor and optimize
+5. **Don't hardcode file paths** — make them configurable
+6. **Don't skip error handling** — always have fallbacks
+7. **Don't overwhelm users** — provide structured, digestible information
+8. **Don't fetch full articles when a section will do** — `zim_get_section` is your friend
 
 ## Advanced Integration Techniques
 
-### Multi-ZIM Coordination
+### Namespace Iteration
 
-Use `search_all` instead of looping over files yourself — it queries every ZIM in the allowed dirs and merges results in one call:
-
-```python
-# One round-trip across every ZIM file in the allowed dirs
-results = json.loads(search_all(query, limit_per_file=5))
-# results["per_file_results"] groups hits by file
-```
-
-### Title-first lookup (skip search overhead)
-
-When you already know the article title, `find_entry_by_title` is much cheaper than full-text search — it tries the normalized `C/<Title>` direct match first (fast path), then falls back to libzim's title-indexed suggester:
+`zim_browse(mode="page")` samples (caps at limit on large namespaces). For exhaustive iteration use `mode="walk"`, which is deterministic cursor pagination by entry ID:
 
 ```python
-hit = json.loads(find_entry_by_title(zim_path, "Photosynthesis"))
-if hit["results"]:
-    body = get_zim_entry(zim_path, hit["results"][0]["path"])
-```
-
-Set `cross_file=True` to query every allowed archive at once.
-
-### Batch retrieval (HTTP-friendly)
-
-`get_zim_entries` (new in v1.0) takes up to 50 entries per call with per-entry success/failure. Per-entry failures don't abort the batch — particularly valuable over HTTP transport where round-trip cost dominates.
-
-```python
-batch = json.loads(get_zim_entries(
-    [{"zim_file_path": zim_path, "entry_path": p} for p in candidate_paths],
-))
-hits = [r for r in batch["results"] if r["success"]]
-```
-
-For a single archive, the bare-string shape is even cleaner:
-
-```python
-get_zim_entries(["A/Foo", "A/Bar"], zim_file_path=zim_path)
-```
-
-### Cheap context: summary and TOC
-
-`get_entry_summary` returns the lead paragraph(s) without loading the full body. `get_table_of_contents` returns a hierarchical TOC tree. Both are excellent "what's in this article?" probes before deciding to fetch full content:
-
-```python
-toc = json.loads(get_table_of_contents(zim_path, entry_path))
-summary = json.loads(get_entry_summary(zim_path, entry_path, max_words=200))
-```
-
-### Namespace iteration
-
-`browse_namespace` samples (caps at 200 entries on large namespaces). For exhaustive iteration use `walk_namespace`, which is deterministic cursor pagination by entry ID:
-
-```python
-cursor = 0
+cursor = None
 while True:
-    page = json.loads(walk_namespace(zim_path, "M", cursor=cursor, limit=200))
-    process(page["entries"])
-    if page["done"]:
+    page = zim_browse(
+        zim_file_path=zim_path,
+        namespace="M",
+        mode="walk",
+        cursor=cursor,
+        limit=200,
+    )
+    process(page.entries)
+    if page.done:
         break
-    cursor = page["next_cursor"]
+    cursor = page.next_cursor
 ```
 
-### MCP prompts
+### MCP Prompts
 
 Three pre-built workflow prompts are always available regardless of mode (Simple or Advanced):
 
-- `/research <topic>` — `search_all` → `get_entry_summary` on top hits → ask which thread to pursue
-- `/summarize <zim_file_path> <entry_path>` — TOC + summary + key links combined
-- `/explore <zim_file_path>` — high-level briefing of one archive
+- `/research <topic>` — `zim_search(cross_file=True)` → `zim_get(view="summary")` on top hits → ask which thread to pursue
+- `/summarize <zim_file_path> <entry_path>` — `zim_get(view="toc")` + `zim_get(view="summary")` + `zim_links(direction="outbound")` combined
+- `/explore <zim_file_path>` — `zim_metadata` → `zim_get(main_page=True)` → `zim_browse(namespace="C", mode="walk", limit=5)` — high-level briefing of one archive
 
 If your client supports MCP prompts, surface these as slash commands rather than reimplementing the workflows in your own orchestration.
 
-### MCP resources
+### MCP Resources
 
 Three URI templates also always available:
 
@@ -484,23 +517,31 @@ The per-entry resource is great for clients that render content directly (browse
 
 Subscribe to `zim://files` or `zim://{name}` for `notifications/resources/updated` when the directory or file changes — see [Resources, Prompts, and Subscriptions](Resources-Prompts-Subscriptions).
 
-### Simple mode considerations
+### Simple Mode Considerations
 
-In Simple mode (the default), only `zim_query` is exposed — pass a natural-language query and the server's intent parser routes to the right underlying operation. If your host LLM is small or struggles with large tool catalogs, prefer Simple mode and let the parser do the routing. For LLMs that handle the full surface, switch to Advanced mode (`OPENZIM_MCP_TOOL_MODE=advanced`) for fine-grained control.
+In Simple mode (the default), only `zim_query` is exposed — pass a natural-language query and the server's intent parser routes to the right underlying operation. If your host LLM is small or struggles with large tool catalogs, prefer Simple mode and let the parser do the routing. For LLMs that handle the full 8-tool surface, switch to Advanced mode (`OPENZIM_MCP_TOOL_MODE=advanced`) for fine-grained control.
+
+**The v2.0.0 8-tool surface fits comfortably below the [MCP Tax](https://www.mmntm.net/articles/mcp-context-tax) pain band (~23.5KB vs the 25–50KB band)** — most 7-8B class open-weights models dispatch reliably against it. The 22-tool v1 surface (~36KB) sat squarely inside the band; if you saw dispatch confusion on v1 with a small model, v2 should be substantially better.
 
 ### Contextual Content Assembly
 
 ```python
 # Assemble context from a single article + its outbound neighbours
 def create_comprehensive_answer(zim_path, entry_path):
-    body = get_zim_entry(zim_path, entry_path)
-    related = json.loads(get_related_articles(zim_path, entry_path, limit=10))
-    # related["outbound_results"] = list of neighbour entries
-    return body, related["outbound_results"]
-
-    return assemble_comprehensive_response(main_content, related, external_links)
+    body = zim_get(zim_file_path=zim_path, entry_path=entry_path)
+    related = zim_links(
+        zim_file_path=zim_path,
+        entry_path=entry_path,
+        direction="related",
+        limit=10,
+    )
+    return body, related.related
 ```
 
 ---
 
-**Ready to implement?** Check the [API Reference](API-Reference) for detailed tool documentation and the [Performance Optimization Guide](Performance-Optimization-Guide) for tuning recommendations.
+**Next steps:**
+
+- **[API Reference](API-Reference)** — full v2.0.0 tool signatures
+- **[Performance Optimization](Performance-Optimization-Guide)** — cache tuning, rate limiting, batching
+- **[Smart Retrieval System](Smart-Retrieval-System-Guide)** — how the search-fallback path resolution works

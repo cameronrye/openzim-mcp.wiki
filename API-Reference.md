@@ -4,27 +4,31 @@ OpenZIM MCP exposes three kinds of MCP surfaces:
 
 | Surface | Count (advanced mode) | Default mode |
 |---------|------------------------|---------------|
-| **Tools** (callable functions) | 21 | only `zim_query` exposed in Simple mode |
+| **Tools** (callable functions) | 8 | only `zim_query` exposed in Simple mode |
 | **Prompts** (slash-command workflows) | 3 | always available |
 | **Resources** (URI-addressable data) | 3 templates + subscriptions | always available |
 
-In **Simple mode** (the default since v0.6.0) only the `zim_query` natural-language tool is exposed. Pass `--mode advanced` (or set `OPENZIM_MCP_TOOL_MODE=advanced`) to expose all 21 specialized tools below.
+In **Simple mode** (the default) only the `zim_query` natural-language tool is exposed. Pass `--mode advanced` (or set `OPENZIM_MCP_TOOL_MODE=advanced`) to expose all 8 specialized tools below.
+
+v2.0.0 collapsed the prior 22-tool advanced surface into 8 consolidated tools. For the mechanical v1 → v2 mapping see the [migration table in CHANGELOG.md](https://github.com/cameronrye/openzim-mcp/blob/main/CHANGELOG.md#migrating-from-v1x--v2-beta).
 
 > **Source of truth:** [openzim_mcp/tools/](https://github.com/cameronrye/openzim-mcp/tree/main/openzim_mcp/tools). If signatures here disagree with code, file an issue — code is canonical.
 
 ## Output format
 
-All tools return a single string. The shape depends on the tool:
+Tools return one of:
 
-- **JSON-string responses** (most tools) — JSON encoded as a string. Parse with `json.loads()` on the client side.
-- **Markdown-string responses** — `get_zim_entry`, `get_main_page` (rendered text with `Title:`, `Path:`, `Type:` lines, then `## Content`).
-- **Errors** — markdown blocks beginning with `**Parameter Validation Error**` or `**Operation Failed**`. Errors do *not* throw — every tool catches and renders to a string. Absolute filesystem paths are redacted to `...filename.zim` so the canonical allowed-directory layout is never leaked.
+- **Structured response objects** (most tools) — typed payloads (`SearchResponse`, `EntryBundle`, `MetadataResponse`, etc.) that the MCP transport serializes. Clients should parse the JSON envelope.
+- **Markdown-string responses** — `zim_get` (single-entry mode) returns a rendered string with `Title:`, `Path:`, `Type:` lines, then a `## Content` block.
+- **Tool errors** — every tool catches exceptions and returns a structured `ToolErrorPayload` (`{operation, message, hint?}`) rather than raising. Path entries inside errors are redacted to `...filename.zim` form so the canonical allowed-directory layout is never leaked.
+
+---
 
 ## Simple mode
 
 ### `zim_query`
 
-Single natural-language tool exposed by default. Routes to the underlying advanced tools via an intent parser.
+Single natural-language tool exposed by default. Routes to the underlying advanced operations via an intent parser.
 
 **Signature:**
 
@@ -34,8 +38,13 @@ zim_query(
     zim_file_path: Optional[str] = None,
     limit: Optional[int] = None,
     offset: int = 0,
+    content_offset: int = 0,
+    cursor: Optional[str] = None,
     max_content_length: Optional[int] = None,
-) -> str
+    compact: bool = True,
+    compact_budget: Optional[Union[str, int]] = None,
+    synthesize: bool = False,
+) -> Union[str, SynthesizeResponse, ToolErrorPayload]
 ```
 
 | Parameter | Type | Default | Notes |
@@ -44,7 +53,12 @@ zim_query(
 | `zim_file_path` | string | `None` | Auto-selects when only one ZIM is in the allowed dirs |
 | `limit` | int | `None` | Max results for search/browse intents |
 | `offset` | int | `0` | Pagination offset |
+| `content_offset` | int | `0` | Pagination within long article body |
+| `cursor` | string | `None` | Opaque cursor for resuming paginated results |
 | `max_content_length` | int | `None` | Max characters for retrieved articles |
+| `compact` | bool | `True` | Compact prose rendering (token-budget aware) |
+| `compact_budget` | str \| int | `None` | Override the compact-mode budget |
+| `synthesize` | bool | `False` | When `True`, return a `SynthesizeResponse` (multi-source briefing) |
 
 **Intents recognized** (incomplete list):
 
@@ -57,424 +71,233 @@ zim_query(
 - "walk namespace M"
 - "find article titled Photosynthesis"
 - "articles related to Climate_Change"
+- "summary of Quantum_mechanics"
 
-**Returns:** intent-specific output; for searches a JSON list of results, for retrievals a rendered article.
-
----
-
-# Advanced tools (21)
-
-## File listing
-
-### `list_zim_files`
-
-```python
-list_zim_files(name_filter: str = "") -> str
-```
-
-| Parameter | Type | Default | Notes |
-|-----------|------|---------|-------|
-| `name_filter` | string | `""` | Case-insensitive substring; only files whose filename contains it are returned. NEW in v1.0. |
-
-**Returns:** JSON string `[{name, path, size, modified}, ...]`.
-
-```json
-[
-  {
-    "name": "wikipedia_en_100_2025-08.zim",
-    "path": "...wikipedia_en_100_2025-08.zim",
-    "size": 124857600,
-    "modified": "2025-08-15T10:30:00"
-  }
-]
-```
+**Returns:** intent-specific output; for searches a markdown list of results, for retrievals a rendered article, for "synthesize" intents a structured `SynthesizeResponse`.
 
 ---
 
-## Content retrieval
+## Advanced tools (8)
 
-### `get_zim_entry`
+### `zim_search`
 
-```python
-get_zim_entry(
-    zim_file_path: str,
-    entry_path: str,
-    max_content_length: Optional[int] = None,
-    content_offset: int = 0,
-) -> str
-```
-
-| Parameter | Type | Default | Range | Notes |
-|-----------|------|---------|-------|-------|
-| `zim_file_path` | string | (required) | | |
-| `entry_path` | string | (required) | | e.g. `A/Some_Article` or `C/Some_Article` |
-| `max_content_length` | int | from config | min 100 | rejected below 100 |
-| `content_offset` | int | `0` | ≥0 | NEW in v1.0; page through long articles without re-fetching the prefix |
-
-**Smart retrieval:** if direct path access fails, the tool falls back to search-derived candidate terms; resolved paths are cached. When fallback resolves to a different path, the response shows both `Requested Path:` and `Actual Path:`.
-
-**Returns:** markdown body — `Title:` / `Path:` (or `Requested Path:` + `Actual Path:` after smart fallback) / `Type:` / optional `Content Offset:` / `## Content` block.
-
-### `get_zim_entries` *(new in v1.0)*
+Full-text / title / suggest search dispatch. Collapses `search_zim_file`, `search_all`, `search_with_filters`, `find_entry_by_title`, `get_search_suggestions` (5 → 1).
 
 ```python
-get_zim_entries(
-    entries: List[Any],          # list of strings OR list of {zim_file_path, entry_path}
-    zim_file_path: Optional[str] = None,
-    max_content_length: Optional[int] = None,
-) -> str
-```
-
-| Parameter | Type | Default | Notes |
-|-----------|------|---------|-------|
-| `entries` | list[str] or list[dict] | (required) | up to **50** per batch |
-| `zim_file_path` | string | `None` | default archive when `entries` are bare strings or dicts omit their own |
-| `max_content_length` | int | from config | per-entry limit |
-
-Two accepted shapes for `entries`:
-
-```python
-# Shape 1: bare strings + default archive
-get_zim_entries(["A/Foo", "A/Bar"], zim_file_path="/path/x.zim")
-
-# Shape 2: dicts (mix archives in one batch)
-get_zim_entries([
-    {"zim_file_path": "/path/x.zim", "entry_path": "A/Foo"},
-    {"zim_file_path": "/path/y.zim", "entry_path": "A/Bar"},
-])
-```
-
-**Returns:** JSON string `{"results": [...], "succeeded": N, "failed": N}`. Each result has `index` (input order), `success` bool, plus either `content` or `error`. Per-entry failures don't abort the batch.
-
-**Rate limiting:** charged per-entry, not per batch — a 50-entry batch costs 50 slots. Prevents trivial bypass.
-
----
-
-## Navigation
-
-### `browse_namespace`
-
-```python
-browse_namespace(
-    zim_file_path: str,
-    namespace: str,
-    limit: int = 50,
-    offset: int = 0,
-) -> str
-```
-
-| Parameter | Range | Notes |
-|-----------|-------|-------|
-| `namespace` | | `C`, `M`, `W`, `X`, `A`, `I` for legacy schemes; domain-style names for modern archives |
-| `limit` | 1-200 | default 50 |
-| `offset` | ≥0 | default 0 |
-
-**Returns:** JSON list of entries. Sampled — for very large namespaces, may cap at 200 entries; use `walk_namespace` for exhaustive iteration.
-
-### `walk_namespace`
-
-```python
-walk_namespace(
-    zim_file_path: str,
-    namespace: str,
-    cursor: int = 0,
-    limit: int = 200,
-) -> str
-```
-
-| Parameter | Range | Notes |
-|-----------|-------|-------|
-| `cursor` | ≥0 | entry ID to resume from |
-| `limit` | 1-500 | default 200 |
-
-Deterministic cursor pagination by entry ID. Pair `next_cursor` with a follow-up call until `done: true`.
-
-**Returns:** JSON `{entries, next_cursor, done}`.
-
-### `search_with_filters`
-
-```python
-search_with_filters(
-    zim_file_path: str,
+zim_search(
     query: str,
+    mode: Literal["fulltext", "title", "suggest"] = "fulltext",
+    zim_file_path: Optional[str] = None,
+    cross_file: bool = False,
     namespace: Optional[str] = None,
     content_type: Optional[str] = None,
     limit: Optional[int] = None,
     offset: int = 0,
-) -> str
-```
-
-Search with optional namespace and MIME-type filters. `limit` 1-100 if given. Streaming-scan implementation (no internal hard cap on hits).
-
-**Returns:** JSON list of matching results.
-
-### `get_search_suggestions`
-
-```python
-get_search_suggestions(
-    zim_file_path: str,
-    partial_query: str,
-    limit: int = 10,
-) -> str
-```
-
-`limit` 1-50, default 10. Auto-complete suggestions for partial queries.
-
-**Returns:** JSON list of suggestion strings.
-
----
-
-## Metadata
-
-### `get_zim_metadata`
-
-```python
-get_zim_metadata(zim_file_path: str) -> str
-```
-
-Reads the M-namespace metadata. Returns JSON with title, language, creator, flavour, etc.
-
-### `get_main_page`
-
-```python
-get_main_page(zim_file_path: str) -> str
-```
-
-Returns the main page entry. Resolved from `archive.main_entry` (which often redirects out of W namespace), with W-namespace fallback. Truncated to ~5000 characters for display.
-
-### `list_namespaces`
-
-```python
-list_namespaces(zim_file_path: str) -> str
-```
-
-Returns JSON namespace breakdown. Deterministically surfaces minority namespaces (M, W, X, I) that random sampling could miss.
-
----
-
-## Article structure
-
-### `get_article_structure`
-
-```python
-get_article_structure(zim_file_path: str, entry_path: str) -> str
-```
-
-Extracts headings, sections, and key metadata. ZIM builds with the `mini` or `nopic` flavour often strip sub-section headings — check the ZIM's flavour metadata if you expect rich structure.
-
-### `extract_article_links`
-
-```python
-extract_article_links(zim_file_path: str, entry_path: str) -> str
-```
-
-Extracts internal and external links. Drops non-navigable schemes (`javascript:`, `mailto:`, `tel:`, `data:`, `blob:`, `vbscript:`).
-
-### `get_entry_summary`
-
-```python
-get_entry_summary(
-    zim_file_path: str,
-    entry_path: str,
-    max_words: int = 200,
-) -> str
-```
-
-`max_words` 1-1000. Lead-paragraph summary without loading the full article. Skips USWDS banners and skip-nav blocks above the first `<h1>`.
-
-**Returns:** JSON `{title, path, summary, word_count, is_truncated}`.
-
-### `get_table_of_contents`
-
-```python
-get_table_of_contents(zim_file_path: str, entry_path: str) -> str
-```
-
-Hierarchical TOC tree. Heading-id resolution falls through `id` → mw-headline anchor → preceding `<a name="">` → slug, returning `(id, source)` so consumers can distinguish real anchors from synthetic slugs.
-
-**Returns:** JSON `{title, path, toc, heading_count, max_depth}`.
-
-### `get_binary_entry`
-
-```python
-get_binary_entry(
-    zim_file_path: str,
-    entry_path: str,
-    max_size_bytes: Optional[int] = None,
-    include_data: bool = True,
-) -> str
-```
-
-| Parameter | Range | Default |
-|-----------|-------|---------|
-| `max_size_bytes` | 1 - 100 MiB | 10 MiB |
-| `include_data` | | `True` (set `False` for metadata-only) |
-
-**Returns:** JSON `{path, title, mime_type, size, size_human, encoding, data, truncated}`. `data` is base64-encoded when included.
-
-### `get_related_articles`
-
-```python
-get_related_articles(
-    zim_file_path: str,
-    entry_path: str,
-    limit: int = 10,
-) -> str
-```
-
-`limit` 1-100, default 10. Returns outbound link-graph neighbors — composed from `extract_article_links` with deduplication. Inbound discovery was removed (too expensive for interactive use; reach for full-text search).
-
-In v1.0 this tool resolves relative hrefs against the source entry's directory, follows redirects to the resolved path, identifies the content namespace correctly on domain-scheme archives, and rejects self-referential refs.
-
-**Returns:** JSON `{outbound_results: [...]}`.
-
----
-
-## Search
-
-### `search_zim_file`
-
-```python
-search_zim_file(
-    zim_file_path: str,
-    query: Optional[str] = None,    # required UNLESS cursor provided
-    limit: Optional[int] = None,
-    offset: int = 0,
     cursor: Optional[str] = None,
-) -> str
-```
-
-| Parameter | Range | Notes |
-|-----------|-------|-------|
-| `query` | | required unless `cursor` is supplied (cursor carries the original query) |
-| `limit` | 1-100 | default from config (10) |
-| `offset` | ≥0 | overridden by `cursor` |
-| `cursor` | opaque | NEW in v1.0; pass `next_cursor` from a prior result to resume |
-
-If both `query` and `cursor` are supplied and they disagree, the tool returns a parameter-validation error rather than silently returning the wrong page.
-
-**Returns:** JSON list of results. Subsequent pages include `next_cursor` until exhausted.
-
-### `search_all`
-
-```python
-search_all(
-    query: str,
-    limit_per_file: Optional[int] = None,    # 1-50, default 5
-    limit: Optional[int] = None,             # alias; limit_per_file wins
-) -> str
-```
-
-Searches every ZIM file in the allowed directories at once and merges the results. Files that can't be searched (corrupt, no full-text index) are skipped without aborting the rest.
-
-**Returns:** JSON `{per_file_results, files_searched, files_with_results, files_failed}`.
-
-### `find_entry_by_title`
-
-```python
-find_entry_by_title(
-    zim_file_path: str,
-    title: str,
-    cross_file: bool = False,
-    limit: int = 10,
-) -> str
+) -> Any
 ```
 
 | Parameter | Notes |
 |-----------|-------|
-| `cross_file` | If `True`, queries every allowed ZIM file |
-| `limit` | 1-50, default 10 |
+| `query` | Required search term, title, or partial-query prefix (depending on `mode`) |
+| `mode` | `"fulltext"` (default; libzim full-text index), `"title"` (title-indexed lookup with fast `C/<Title>` path), or `"suggest"` (auto-complete prefix) |
+| `zim_file_path` | Optional when `cross_file=True`; otherwise required (unless only one ZIM in allowed dirs) |
+| `cross_file` | When `True`, queries every allowed ZIM file (replaces `search_all`). Multi-archive merges into `per_file_results` |
+| `namespace`, `content_type` | Optional filters (only meaningful for `mode="fulltext"`); replaces `search_with_filters` |
+| `limit` | 1–100 for `fulltext`/`title`, 1–50 for `suggest` |
+| `cursor` | Opaque cursor from a prior result; resumes the search where it left off |
 
-Cheaper than full-text search when the caller knows the title. Tries a normalized `C/<Title>` direct match first (fast path), then falls back to libzim's title-indexed suggestion search.
-
-**Returns:** JSON `{query, results, fast_path_hit, files_searched}`.
+**Returns:** mode-shaped response — `SearchResponse` / `SearchAllResponse` / `SearchWithFiltersResponse` / `FindEntryResponse` / `SearchSuggestionsResponse` — or `ToolErrorPayload` on validation failure. Subsequent pages include `next_cursor` until exhausted.
 
 ---
 
-## Server diagnostics
+### `zim_get`
 
-### `get_server_health`
+Single-entry / batch / binary / main-page / view-mode entry fetch. Collapses `get_zim_entry`, `get_zim_entries`, `get_main_page`, `get_binary_entry`, `get_entry_summary`, `get_table_of_contents`, `get_article_structure` (7 → 1).
 
 ```python
-get_server_health() -> str
+zim_get(
+    zim_file_path: str,
+    entry_path: Optional[str] = None,
+    entry_paths: Optional[List[str]] = None,
+    view: Literal["full", "summary", "toc", "structure"] = "full",
+    binary: bool = False,
+    main_page: bool = False,
+    max_content_length: Optional[int] = None,
+    content_offset: int = 0,
+    compact: bool = False,
+    compact_budget: Optional[Union[str, int]] = None,
+) -> Any
 ```
 
-**Returns:** JSON with this shape:
+Exactly one of these four branch selectors must be set:
+
+| Branch | Selector | Returns |
+|--------|----------|---------|
+| Single-entry (article body) | `entry_path="..."` | Markdown string with `Title:` / `Path:` / `## Content` |
+| Single-entry view modes | `entry_path="..."` + `view="summary"` / `"toc"` / `"structure"` | Structured response (summary / TOC tree / headings) |
+| Batch | `entry_paths=[...]` (up to 50) | `{results, succeeded, failed}` — per-entry success/error |
+| Binary | `entry_path="..."` + `binary=True` | `{path, title, mime_type, size, encoding, data}` (base64) |
+| Main page | `main_page=True` | Archive main page entry |
+
+The four branches are **mutually exclusive**. Setting more than one (e.g. `entry_path` + `entry_paths`, or `main_page` + `view="summary"`) returns a `ToolErrorPayload` with `operation="invalid_path_combination"`.
+
+| Parameter | Notes |
+|-----------|-------|
+| `view` | `"full"` (default; article body), `"summary"` (opening paragraph), `"toc"` (hierarchical TOC), `"structure"` (headings + section anchors). Ignored when `binary=True` or `main_page=True` |
+| `binary` | When `True`, returns raw bytes (base64) with native MIME type. Default per-entry cap 10 MiB |
+| `max_content_length` | Per-entry char cap, min 100 |
+| `content_offset` | Page through long articles without re-fetching the prefix |
+| `compact` | Compact-mode prose (default `False` at v2.0 — preserves legacy byte-identical behavior). v2.5 will revisit the default with telemetry |
+| `compact_budget` | Optional budget override for compact mode |
+
+**Smart retrieval:** if direct path access fails, single-entry mode falls back to search-derived candidate terms; resolved paths are cached. When fallback resolves to a different path, the response shows both `Requested Path:` and `Actual Path:`.
+
+---
+
+### `zim_get_section`
+
+Section-level fetch by section ID. Renamed from `get_section`.
+
+```python
+zim_get_section(
+    zim_file_path: str,
+    entry_path: str,
+    section_id: str,
+    max_chars: Optional[int] = None,
+    compact: bool = True,
+    compact_budget: Optional[Union[str, int]] = None,
+) -> Any
+```
+
+| Parameter | Notes |
+|-----------|-------|
+| `section_id` | Required; the heading ID or anchor from a prior `zim_get(view="toc"|"structure")` response |
+| `max_chars` | Per-section char cap |
+| `compact` | Default `True`. v2.0 surface-uniformity parameter — a no-op at the data layer because the bundle is always compact-rendered. v2.5 #18 will wire the real raw-text path |
+| `compact_budget` | Optional budget override |
+
+**Returns:** structured response with section body, heading metadata, and adjacent-section hints.
+
+---
+
+### `zim_browse`
+
+Namespace browse / walk dispatch. Collapses `browse_namespace` + `walk_namespace`.
+
+```python
+zim_browse(
+    zim_file_path: str,
+    namespace: str,
+    mode: Literal["page", "walk"] = "page",
+    cursor: Optional[str] = None,
+    limit: Optional[int] = None,
+    offset: int = 0,
+) -> Any
+```
+
+| Mode | Behavior |
+|------|----------|
+| `"page"` (default) | Sampled namespace overview, paginated by `limit` + `offset`. For very large namespaces may cap entries — use `mode="walk"` for exhaustive iteration |
+| `"walk"` | Cursor-paginated deterministic iteration by entry ID. Pair `next_cursor` with a follow-up call until `done: true` |
+
+| Parameter | Range | Notes |
+|-----------|-------|-------|
+| `namespace` | | `C`, `M`, `W`, `X`, `A`, `I` for legacy schemes; domain-style names for modern archives |
+| `limit` | 1–500 | Default 50 (`page`) / 200 (`walk`) |
+| `cursor`, `offset` | | `cursor` only valid with `mode="walk"`; `offset` only valid with `mode="page"` |
+
+**Returns:** `{entries, next_cursor, done}` for `walk`, or a sampled JSON list for `page`.
+
+---
+
+### `zim_metadata`
+
+Combined archive metadata + namespaces. Collapses `get_zim_metadata` + `list_namespaces`.
+
+```python
+zim_metadata(zim_file_path: str) -> Any
+```
+
+**Returns:** structured response with archive M-namespace metadata (`title`, `language`, `creator`, `flavour`, `date`, etc.) and a deterministic namespace breakdown (surfaces minority namespaces — `M`, `W`, `X`, `I` — that random sampling could miss).
+
+---
+
+### `zim_links`
+
+Outbound / related link-graph dispatch. Collapses `extract_article_links` + `get_related_articles`.
+
+```python
+zim_links(
+    zim_file_path: str,
+    entry_path: str,
+    direction: Literal["outbound", "related"] = "outbound",
+    cursor: Optional[str] = None,
+    limit: Optional[int] = None,
+    offset: int = 0,
+) -> Any
+```
+
+| Direction | Behavior |
+|-----------|----------|
+| `"outbound"` (default) | All internal + external links extracted from the article body. Drops non-navigable schemes (`javascript:`, `mailto:`, `tel:`, `data:`, `blob:`, `vbscript:`) |
+| `"related"` | Outbound link-graph neighbors with deduplication. Replaces `get_related_articles` |
+
+`direction="inbound"` is reserved for v2.5 (lands with the link-graph sidecar).
+
+Relative hrefs are resolved against the source entry's directory; redirects are followed to resolved paths; the content namespace is identified correctly on domain-scheme archives; self-referential refs are rejected.
+
+**Returns:** `{outbound_links: [...], internal_count, external_count, media_count}` (outbound) or `{related: [...]}` (related).
+
+---
+
+### `zim_health`
+
+Combined server health, configuration, and loaded archives. Collapses `get_server_health` + `get_server_configuration` + `list_zim_files`.
+
+```python
+zim_health() -> Any
+```
+
+No parameters.
+
+**Returns:** structured response with this shape (abbreviated):
 
 ```json
 {
-  "timestamp": "2026-05-02T15:30:00.000000",
-  "status": "healthy",
-  "server_name": "openzim-mcp",
-  "uptime_info": {
-    "process_id": "[REDACTED]",
-    "started_at": "2026-05-02T15:00:00.000000"
+  "health": {
+    "timestamp": "2026-05-27T15:30:00.000000",
+    "status": "healthy",
+    "server_name": "openzim-mcp",
+    "uptime_info": { "process_id": "[REDACTED]", "started_at": "..." },
+    "cache_performance": { "hits": 1024, "misses": 256, "hit_rate": 0.8 },
+    "health_checks": { "directories_accessible": 1, "zim_files_found": 5, "permissions_ok": true },
+    "recommendations": [],
+    "warnings": []
   },
-  "configuration": {
-    "allowed_directories": 1,
-    "cache_enabled": true,
-    "config_hash": "abc12345..."
-  },
-  "cache_performance": {
-    "enabled": true,
-    "size": 42,
-    "max_size": 100,
-    "ttl_seconds": 3600,
-    "hits": 1024,
-    "misses": 256,
-    "hit_rate": 0.8
-  },
-  "health_checks": {
-    "directories_accessible": 1,
-    "zim_files_found": 5,
-    "permissions_ok": true
-  },
-  "recommendations": [],
-  "warnings": []
-}
-```
-
-`process_id` is **always** `"[REDACTED]"` — diagnostic output frequently lands in bug reports. Path entries inside warnings are also redacted.
-
-### `get_server_configuration`
-
-```python
-get_server_configuration() -> str
-```
-
-**Returns:** JSON with this shape:
-
-```json
-{
   "configuration": {
     "server_name": "openzim-mcp",
     "allowed_directories": ["...zim-files"],
-    "allowed_directories_count": 1,
     "cache_enabled": true,
     "cache_max_size": 100,
-    "cache_ttl_seconds": 3600,
-    "content_max_length": 100000,
-    "content_snippet_length": 1000,
-    "search_default_limit": 10,
+    "tool_mode": "advanced",
+    "transport": "stdio",
     "config_hash": "<sha256>",
     "server_pid": "[REDACTED]"
   },
-  "diagnostics": {
-    "validation_status": "ok",
-    "warnings": [],
-    "recommendations": []
-  },
-  "timestamp": "2026-05-02T15:30:00.000000"
+  "loaded_archives": [
+    { "name": "wikipedia_en_100_2026-02.zim", "path": "...wikipedia_en_100_2026-02.zim", "size": 124857600, "modified": "2026-02-15T10:30:00" }
+  ]
 }
 ```
 
-`server_pid` is **always** `"[REDACTED]"`. Allowed directories are shown as `...basename` to avoid leaking the canonical layout.
+`process_id` / `server_pid` are **always** `"[REDACTED]"` — diagnostic output frequently lands in bug reports. Allowed directories are shown as `...basename` to avoid leaking the canonical layout.
 
 ---
 
-# MCP Prompts
+## MCP Prompts
 
-Three slash-command workflows. See [openzim_mcp/tools/prompts.py](https://github.com/cameronrye/openzim-mcp/blob/main/openzim_mcp/tools/prompts.py).
+Three slash-command workflows (unchanged from v1). See [openzim_mcp/tools/prompts.py](https://github.com/cameronrye/openzim-mcp/blob/main/openzim_mcp/tools/prompts.py).
 
 User-supplied arguments are sanitized: ASCII control characters are replaced with spaces, backticks are stripped (template delimiter), and the value is capped at 200 characters before being interpolated. Apostrophes and double quotes are preserved (real entry paths contain them, e.g. `C/Schrödinger's_cat`).
 
@@ -484,7 +307,7 @@ User-supplied arguments are sanitized: ASCII control characters are replaced wit
 research(topic: str)
 ```
 
-Workflow: `search_all` across archives, then `get_entry_summary` on the top hits, then ask the user which thread to pursue.
+Workflow: `zim_search(query=topic, cross_file=True)` across archives, then `zim_get(entry_path=..., view="summary")` on the top hits, then ask the user which thread to pursue.
 
 ### `/summarize`
 
@@ -492,7 +315,7 @@ Workflow: `search_all` across archives, then `get_entry_summary` on the top hits
 summarize(zim_file_path: str, entry_path: str)
 ```
 
-Workflow: `get_table_of_contents` → `get_entry_summary` → `extract_article_links`, combined into a TL;DR + section list + 5-10 most relevant outbound links.
+Workflow: `zim_get(view="toc")` → `zim_get(view="summary")` → `zim_links(direction="outbound")`, combined into a TL;DR + section list + 5–10 most relevant outbound links.
 
 ### `/explore`
 
@@ -500,25 +323,25 @@ Workflow: `get_table_of_contents` → `get_entry_summary` → `extract_article_l
 explore(zim_file_path: str)
 ```
 
-Workflow: `get_zim_metadata` → `list_namespaces` → `get_main_page` → `walk_namespace(namespace="C", limit=5)`. Produces a compact briefing.
+Workflow: `zim_metadata` → `zim_get(main_page=True)` → `zim_browse(namespace="C", mode="walk", limit=5)`. Produces a compact briefing.
 
 If a prompt is invoked without required args (or args reduce to empty after sanitization), the response asks the user to supply them.
 
 ---
 
-# MCP Resources
+## MCP Resources
 
-Three URI templates. See [openzim_mcp/tools/resource_tools.py](https://github.com/cameronrye/openzim-mcp/blob/main/openzim_mcp/tools/resource_tools.py).
+Three URI templates (unchanged from v1). See [openzim_mcp/tools/resource_tools.py](https://github.com/cameronrye/openzim-mcp/blob/main/openzim_mcp/tools/resource_tools.py).
 
 ### `zim://files`
 
-JSON list of every ZIM file in the allowed directories. Same shape as `list_zim_files` output.
+JSON list of every ZIM file in the allowed directories. Same shape as the `loaded_archives` field of `zim_health`.
 
 ### `zim://{name}`
 
 Overview of one ZIM file: metadata, namespace breakdown, and main-page preview (truncated to 2000 characters). `{name}` is the bare basename without `.zim` (e.g. `wikipedia_en_climate_change_mini_2024-06`).
 
-### `zim://{name}/entry/{path}` *(new in v1.0)*
+### `zim://{name}/entry/{path}`
 
 Single entry served with native MIME type:
 
@@ -535,7 +358,7 @@ A literal slash will fail to route. See the [Resources, Prompts, and Subscriptio
 
 ---
 
-# Resource subscriptions *(new in v1.0)*
+## Resource subscriptions
 
 Clients can subscribe to `zim://files` or `zim://{name}` and receive `notifications/resources/updated` whenever:
 
@@ -547,31 +370,51 @@ Configuration:
 | Env var | Default | Notes |
 |---------|---------|-------|
 | `OPENZIM_MCP_SUBSCRIPTIONS_ENABLED` | `true` | master switch |
-| `OPENZIM_MCP_WATCH_INTERVAL_SECONDS` | `5` | 1-60 |
+| `OPENZIM_MCP_WATCH_INTERVAL_SECONDS` | `5` | 1–60 |
 
 See [Resources, Prompts, and Subscriptions](Resources-Prompts-Subscriptions) for full client-side examples.
 
 ---
 
-# Rate limiting
+## Rate limiting
 
-All tools are subject to a global token-bucket limiter (default 10 req/s, burst 20). Per-operation costs (defaults from `RATE_LIMIT_COSTS`):
+All tools are subject to a global token-bucket limiter (default 10 req/s, burst 20). Costs are charged per **internal operation**, not per tool call — a v2 tool that dispatches over multiple modes resolves to a specific underlying operation key:
 
-| Operation | Cost |
-|-----------|------|
-| `get_binary_entry` | 3 |
-| `search`, `search_with_filters`, `find_entry_by_title`, `get_related_articles` | 2 |
-| All others (incl. per-entry charge for `get_zim_entries`) | 1 |
+| Tool call | Internal operation | Cost |
+|-----------|--------------------|------|
+| `zim_search(mode="fulltext"|"title")` | `search` / `find_entry_by_title` | 2 |
+| `zim_search(mode="suggest")` | `suggestions` | 1 |
+| `zim_search(cross_file=True)` | charged per archive scanned | varies |
+| `zim_get(entry_path=...)` | `get_entry` | 1 |
+| `zim_get(entry_paths=[...])` | `get_zim_entries` (per-entry charge) | N |
+| `zim_get(binary=True)` | `get_binary_entry` | 3 |
+| `zim_get(view="structure"|"toc"|"summary")` | `get_structure` | 1 |
+| `zim_browse(mode="page"|"walk")` | `browse_namespace` | 1 |
+| `zim_metadata` | `get_metadata` | 1 |
+| `zim_links(direction="related")` | `get_related_articles` | 2 |
+| `zim_links(direction="outbound")` | default | 1 |
+| `zim_health`, `zim_get_section`, `zim_query` (per-intent) | default | 1 |
 
 Tune via `OPENZIM_MCP_RATE_LIMIT__REQUESTS_PER_SECOND`, `__BURST_SIZE`, and `__PER_OPERATION_LIMITS`. See [Configuration Guide](Configuration-Guide#rate-limiting).
 
-When the limit is exceeded, the tool returns a markdown error block with a `Retry-After` recommendation; it does not raise.
+When the limit is exceeded, the tool returns a `ToolErrorPayload` with a `retry_after` hint; it does not raise.
 
 ---
 
-# Error responses
+## Error responses
 
-Every tool wraps exceptions and returns a markdown string starting with `**Parameter Validation Error**` or `**Operation Failed**`. There is no `{status, data, error}` envelope and no enumerated error-code table — the exception class hierarchy in [openzim_mcp/exceptions.py](https://github.com/cameronrye/openzim-mcp/blob/main/openzim_mcp/exceptions.py) is the canonical source:
+Every tool wraps exceptions and returns a structured `ToolErrorPayload`:
+
+```json
+{
+  "status": "error",
+  "operation": "invalid_path_combination",
+  "message": "Set exactly one of: entry_path, entry_paths, binary, main_page",
+  "hint": "Use entry_paths=[...] for batch fetch"
+}
+```
+
+The error classes in [openzim_mcp/exceptions.py](https://github.com/cameronrye/openzim-mcp/blob/main/openzim_mcp/exceptions.py) are the canonical source for the underlying exception hierarchy:
 
 - `OpenZimMcpError` — base
 - `OpenZimMcpConfigurationError`
@@ -579,7 +422,40 @@ Every tool wraps exceptions and returns a markdown string starting with `**Param
 - `OpenZimMcpArchiveError`
 - `OpenZimMcpRateLimitError`
 
-Absolute filesystem paths in error messages are redacted to `...filename.zim` form. PIDs are redacted in diagnostics output. This means error text in v1.0 is safe to copy into bug reports.
+Absolute filesystem paths in error messages are redacted to `...filename.zim` form. PIDs are redacted in diagnostics output. Error text in v2.0 is safe to copy into bug reports.
+
+---
+
+## v1 → v2 migration
+
+The full mechanical mapping lives in [CHANGELOG.md → migration table](https://github.com/cameronrye/openzim-mcp/blob/main/CHANGELOG.md#migrating-from-v1x--v2-beta). Quick lookup:
+
+| v1 call | v2 equivalent |
+| --- | --- |
+| `list_zim_files()` | `zim_health()` → `.loaded_archives` |
+| `get_server_health()` | `zim_health()` → `.health` |
+| `get_server_configuration()` | `zim_health()` → `.configuration` |
+| `get_zim_metadata(path)` | `zim_metadata(path)` → `.metadata` |
+| `list_namespaces(path)` | `zim_metadata(path)` → `.namespaces` |
+| `get_main_page(path)` | `zim_get(path, main_page=True)` |
+| `search_zim_file(path, q)` | `zim_search(q, zim_file_path=path)` |
+| `search_all(q)` | `zim_search(q, cross_file=True)` |
+| `search_with_filters(path, q, ns=, ct=)` | `zim_search(q, zim_file_path=path, namespace=ns, content_type=ct)` |
+| `find_entry_by_title(path, title)` | `zim_search(title, zim_file_path=path, mode="title")` |
+| `get_search_suggestions(path, prefix)` | `zim_search(prefix, zim_file_path=path, mode="suggest")` |
+| `get_zim_entry(path, entry_path)` | `zim_get(path, entry_path=entry_path)` |
+| `get_zim_entries(path, entries)` | `zim_get(path, entry_paths=entries)` |
+| `get_binary_entry(path, entry_path)` | `zim_get(path, entry_path=entry_path, binary=True)` |
+| `get_entry_summary(path, entry_path)` | `zim_get(path, entry_path=entry_path, view="summary")` |
+| `get_table_of_contents(path, entry_path)` | `zim_get(path, entry_path=entry_path, view="toc")` |
+| `get_article_structure(path, entry_path)` | `zim_get(path, entry_path=entry_path, view="structure")` |
+| `get_section(path, entry_path, section_id)` | `zim_get_section(path, entry_path, section_id)` |
+| `browse_namespace(path, namespace)` | `zim_browse(path, namespace)` |
+| `walk_namespace(path, namespace)` | `zim_browse(path, namespace, mode="walk")` |
+| `extract_article_links(path, entry_path)` | `zim_links(path, entry_path)` |
+| `get_related_articles(path, entry_path)` | `zim_links(path, entry_path, direction="related")` |
+
+There are no on-the-wire aliases at v2.0 — old tool names disappear cleanly per the foundational v2 decisions.
 
 ---
 

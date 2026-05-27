@@ -55,11 +55,11 @@ openzim-mcp ~/zim-files
 python -m openzim_mcp ~/zim-files
 
 # You should see two log lines like:
-# 2026-05-02 15:30:00,000 - openzim_mcp.main - INFO - OpenZIM MCP server started in SIMPLE mode (1 intelligent tool + all underlying tools)
+# 2026-05-27 15:30:00,000 - openzim_mcp.main - INFO - OpenZIM MCP server started in SIMPLE mode (1 intelligent tool)
 # 2026-05-02 15:30:00,001 - openzim_mcp.main - INFO - Allowed directories: /home/user/zim-files
 ```
 
-By default the server runs in **Simple mode**, which exposes one natural-language tool (`zim_query`). Phrase requests as questions ("list available ZIM files", "search for biology") and the server routes them to the right underlying operation. To get the full 21-tool surface, pass `--mode advanced`:
+By default the server runs in **Simple mode**, which exposes one natural-language tool (`zim_query`). Phrase requests as questions ("list available ZIM files", "search for biology") and the server routes them to the right underlying operation. To get the full v2.0.0 8-tool surface (`zim_query`, `zim_search`, `zim_get`, `zim_get_section`, `zim_browse`, `zim_metadata`, `zim_links`, `zim_health`), pass `--mode advanced`:
 
 ```bash
 openzim-mcp --mode advanced ~/zim-files
@@ -206,7 +206,7 @@ In Simple mode (default), phrase as a question:
 What's the server health and cache performance?
 ```
 
-In Advanced mode, the LLM can call `get_server_health` directly.
+In Advanced mode, the LLM can call `zim_health` directly (the v2.0.0 consolidation of `get_server_health` + `get_server_configuration` + `list_zim_files`).
 
 **Expected Response**: JSON with `status`, `cache_performance`, `health_checks`, and any warnings/recommendations. `process_id` will be `[REDACTED]`.
 

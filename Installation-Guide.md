@@ -206,14 +206,14 @@ OpenZIM MCP ships a multi-arch image at `ghcr.io/cameronrye/openzim-mcp` (`linux
 
 ```bash
 # Pull
-docker pull ghcr.io/cameronrye/openzim-mcp:1.0.0
+docker pull ghcr.io/cameronrye/openzim-mcp:2.0.0
 
 # Run with HTTP transport, bound to all interfaces (the image default).
 # The server REFUSES to bind 0.0.0.0 without OPENZIM_MCP_AUTH_TOKEN.
 docker run --rm -p 8000:8000 \
   -v /srv/zim:/data:ro \
   -e OPENZIM_MCP_AUTH_TOKEN="$(openssl rand -hex 32)" \
-  ghcr.io/cameronrye/openzim-mcp:1.0.0
+  ghcr.io/cameronrye/openzim-mcp:2.0.0
 ```
 
 The image entrypoint is `python -m openzim_mcp /data`, so mount your ZIM directory at `/data`. Default env vars in the image: `OPENZIM_MCP_TRANSPORT=http`, `OPENZIM_MCP_HOST=0.0.0.0`, `OPENZIM_MCP_PORT=8000`.
@@ -264,11 +264,11 @@ make test
 ### Expected Output
 
 ```
-2026-05-02 15:30:00,000 - openzim_mcp.main - INFO - OpenZIM MCP server started in SIMPLE mode (1 intelligent tool + all underlying tools)
+2026-05-27 15:30:00,000 - openzim_mcp.main - INFO - OpenZIM MCP server started in SIMPLE mode (1 intelligent tool)
 2026-05-02 15:30:00,001 - openzim_mcp.main - INFO - Allowed directories: /path/to/zim/files
 ```
 
-Default mode is **Simple** (one natural-language tool). For all 21 tools, pass `--mode advanced`.
+Default mode is **Simple** (one natural-language tool). For all 8 v2.0.0 tools (`zim_query`, `zim_search`, `zim_get`, `zim_get_section`, `zim_browse`, `zim_metadata`, `zim_links`, `zim_health`), pass `--mode advanced`.
 
 ## MCP Client Configuration
 
