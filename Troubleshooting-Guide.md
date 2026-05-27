@@ -1,8 +1,29 @@
 # Troubleshooting Guide
 
-> **⚠️ Pending v2.0.0 review.** This page was last refreshed for v1.0 and may reference the legacy 22-tool advanced surface (e.g. `search_zim_file`, `get_zim_entry`, `browse_namespace`). v2.0.0 consolidated this to 8 tools — `zim_query`, `zim_search`, `zim_get`, `zim_get_section`, `zim_browse`, `zim_metadata`, `zim_links`, `zim_health`. Most failure modes (HTTP transport, smart retrieval, subscriptions, rate limiting) are unchanged at the operational level. **Error responses changed shape**: v2 returns structured `ToolErrorPayload` dicts (`{status: "error", operation, message, hint?}`) instead of markdown error blocks. For current canonical tool reference see the [API Reference](API-Reference) and the [v1 → v2 migration table](https://github.com/cameronrye/openzim-mcp/blob/main/CHANGELOG.md#migrating-from-v1x--v2-beta).
+Common issues, error messages, and solutions for OpenZIM MCP v2.0.0.
 
-Common issues, error messages, and solutions for OpenZIM MCP.
+## Error response shape (v2.0.0)
+
+Before diving into specific failure modes — v2.0.0 changed how errors come back from tools. Every tool catches exceptions and returns a structured `ToolErrorPayload` instead of raising:
+
+```json
+{
+  "status": "error",
+  "operation": "invalid_path_combination",
+  "message": "Set exactly one of: entry_path, entry_paths, binary, main_page",
+  "hint": "Use entry_paths=[...] for batch fetch"
+}
+```
+
+Check for it with `isinstance(result, dict) and result.get("status") == "error"`. Common v2 error `operation` values you'll see in this guide:
+
+- `invalid_path_combination` — `zim_get` got conflicting branch selectors (e.g. `entry_path` + `main_page`)
+- `invalid_mode` — `zim_browse`, `zim_search`, or `zim_links` got an unsupported mode/direction
+- `invalid_section` — `zim_get_section` got an empty/missing `section_id`
+- `invalid_content_offset` — `zim_get` / `zim_query` got a negative `content_offset`
+- specific operation names (`get_entry`, `search`, etc.) for underlying-operation failures (smart retrieval miss, archive read error, rate-limit exhausted)
+
+The underlying exception hierarchy in [openzim_mcp/exceptions.py](https://github.com/cameronrye/openzim-mcp/blob/main/openzim_mcp/exceptions.py) is the canonical source.
 
 ## Quick Diagnostics
 
@@ -15,7 +36,7 @@ First, run the server health check to identify issues:
 "Check the server health and configuration"
 ```
 
-This will run `get_server_health` and `get_server_configuration`. (`diagnose_server_state` and `resolve_server_conflicts` were removed in v1.0 along with multi-instance conflict tracking — these are no longer needed.)
+This will run `zim_health`, which in v2.0.0 returns combined health, configuration, and loaded-archives data in one response (consolidating the v1 `get_server_health` + `get_server_configuration` + `list_zim_files` tools).
 
 If the server is running over HTTP, you can also probe `/healthz` and `/readyz` directly without a token — both are auth-exempt.
 
@@ -71,7 +92,7 @@ If the server is running over HTTP, you can also probe `/healthz` and `/readyz` 
 
 **Symptoms**:
 
-- Empty file list from `list_zim_files`
+- Empty `.loaded_archives` from `zim_health`
 - Server starts but no content available
 
 **Solutions**:
@@ -176,8 +197,8 @@ If the server is running over HTTP, you can also probe `/healthz` and `/readyz` 
 **Solutions**:
 
 1. **Try broader terms**: Use more general search terms
-2. **Browse namespaces**: Use `browse_namespace` to explore content
-3. **Check ZIM metadata**: Use `get_zim_metadata` to understand content
+2. **Browse namespaces**: Use `zim_browse` to explore content
+3. **Check ZIM metadata**: Use `zim_metadata` to understand content (combined metadata + namespace counts)
 4. **Try different ZIM files**: Test with known-good content
 
 ### Entry Not Found
@@ -188,8 +209,8 @@ If the server is running over HTTP, you can also probe `/healthz` and `/readyz` 
 
 **Solutions**:
 
-1. **Use search first**: Search for the article title
-2. **Check exact path**: Use `browse_namespace` to find correct path
+1. **Use title-mode search first**: `zim_search(query="Article Name", mode="title")` is the cheapest title-to-path resolver
+2. **Check exact path**: Use `zim_browse(namespace="C")` to find correct path
 3. **Try different encodings**:
    - `A/Article_Name` vs `A/Article%20Name`
    - `A/Article_Name` vs `A/Article-Name`
@@ -204,8 +225,8 @@ If the server is running over HTTP, you can also probe `/healthz` and `/readyz` 
 **Solutions**:
 
 1. **Increase limit**: Use higher `max_content_length` value
-2. **Get structure first**: Use `get_article_structure` to understand content
-3. **Request specific sections**: Target specific parts of long articles
+2. **Get structure first**: Use `zim_get(view="structure")` or `zim_get(view="toc")` to understand content cheaply
+3. **Request specific sections**: Use `zim_get_section(section_id=...)` to target specific parts of long articles
 
 ## Performance Issues
 
@@ -240,7 +261,7 @@ If the server is running over HTTP, you can also probe `/healthz` and `/readyz` 
 
 **Issue**: Poor cache performance or cache misses
 
-**Diagnostics**: cache stats live inside `get_server_health.cache_performance`:
+**Diagnostics**: cache stats live inside `zim_health` under `.health.cache_performance`:
 
 ```text
 "Get server health and show cache performance"
@@ -252,7 +273,7 @@ The `cache_performance` block has `enabled, size, max_size, ttl_seconds, hits, m
 
 1. **Increase cache size**: Raise `OPENZIM_MCP_CACHE__MAX_SIZE`.
 2. **Increase TTL**: Raise `OPENZIM_MCP_CACHE__TTL_SECONDS`.
-3. **Flush the cache**: There are no `cache_clear` / `cache_stats` / `warm_cache` tools in v1.0 — restart the server to flush. (For pre-warming after restart, call `get_zim_entry` on your high-value entries from your client.)
+3. **Flush the cache**: There are no `cache_clear` / `cache_stats` / `warm_cache` tools — restart the server to flush. (For pre-warming after restart, call `zim_get(entry_path=...)` on your high-value entries from your client.)
 4. **Aim for >70% hit rate** for read-heavy workloads.
 
 ## Security Issues
@@ -348,11 +369,11 @@ A literal slash will fail to route. Other RFC 3986 reserved characters in the pa
 
 ### Cleaner `OpenZimMcpConfigurationError` instead of pydantic dump
 
-v1.0 catches `pydantic.ValidationError` from `OpenZimMcpConfig` construction and re-surfaces it as `OpenZimMcpConfigurationError` with a human-readable message naming the offending field. If you're grepping logs for "validation error", search for `OpenZimMcpConfigurationError` instead.
+The server catches `pydantic.ValidationError` from `OpenZimMcpConfig` construction and re-surfaces it as `OpenZimMcpConfigurationError` with a human-readable message naming the offending field. If you're grepping logs for "validation error", search for `OpenZimMcpConfigurationError` instead.
 
-### Path traversal warnings now show `...filename.zim`
+### Path traversal warnings show `...filename.zim`
 
-Path-traversal rejections previously leaked the canonical allowed-directory layout. v1.0 redacts to `...filename.zim`. The truncated form is expected, not corrupted output.
+Path-traversal rejections redact absolute filesystem paths to `...filename.zim` form so the canonical allowed-directory layout is not leaked. The truncated form is expected, not corrupted output.
 
 ## Advanced Debugging
 
@@ -383,8 +404,8 @@ Look for error patterns in server output:
 ### Before Asking for Help
 
 1. **Check this guide**: Review relevant sections above
-2. **Run diagnostics**: Use `get_server_health` and `get_server_configuration` (note: `diagnose_server_state` was removed in v1.0)
-3. **Check logs**: Look for error messages — error text in v1.0 is safe to copy verbatim (paths and PIDs are redacted)
+2. **Run diagnostics**: Use `zim_health` (v2.0.0 combines the v1 `get_server_health` + `get_server_configuration` + `list_zim_files` into one tool)
+3. **Check logs**: Look for error messages — error text is safe to copy verbatim (paths and PIDs are redacted)
 4. **Test minimal case**: Reproduce with simple setup
 
 ### Where to Get Help
@@ -399,7 +420,7 @@ When reporting issues, include:
 
 - **Operating system** and version
 - **Python version**: `python --version`
-- **OpenZIM MCP version**: `python -c "import openzim_mcp; print(openzim_mcp.__version__)"` or check `get_server_configuration` (v1.0 reads from `importlib.metadata`; `serverInfo.version` now reports openzim-mcp's actual version, not the FastMCP SDK default)
+- **OpenZIM MCP version**: `python -c "import openzim_mcp; print(openzim_mcp.__version__)"` or check `zim_health` → `.configuration.config_hash` and the MCP `serverInfo.version` (reads from `importlib.metadata`; reports openzim-mcp's actual version, not the FastMCP SDK default)
 - **ZIM file details**: Size, source, name
 - **Error messages**: Full error text
 - **Configuration**: MCP client config (remove sensitive paths)

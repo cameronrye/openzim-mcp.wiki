@@ -1,8 +1,6 @@
 # Configuration Guide
 
-> **⚠️ Pending v2.0.0 review.** This page was last refreshed for v1.0.0. Most configuration (env vars, CLI flags, cache settings, rate limiting, transport options) is unchanged in v2.0.0. v2 adds no new env vars — the `tool_mode` filter (`simple` vs `advanced`) and rate-limit cost mapping are both backward-compatible. For the v1 → v2 tool-surface change see the [API Reference](API-Reference) and the [v1 → v2 migration table](https://github.com/cameronrye/openzim-mcp/blob/main/CHANGELOG.md#migrating-from-v1x--v2-beta).
-
-Every supported environment variable, CLI flag, and configuration field for OpenZIM MCP.
+Every supported environment variable, CLI flag, and configuration field for OpenZIM MCP v2.0.0.
 
 > **Source of truth:** [openzim_mcp/config.py](https://github.com/cameronrye/openzim-mcp/blob/main/openzim_mcp/config.py) and [openzim_mcp/defaults.py](https://github.com/cameronrye/openzim-mcp/blob/main/openzim_mcp/defaults.py). If this page disagrees with code, code wins — please file an issue.
 
@@ -22,7 +20,7 @@ A bad value raises `OpenZimMcpConfigurationError` at startup with a human-readab
 
 ```bash
 # Default: simple — exposes one natural-language tool (zim_query)
-# Set to advanced for the full 21-tool surface
+# Set to advanced for the full v2.0.0 8-tool surface
 export OPENZIM_MCP_TOOL_MODE=advanced
 ```
 
@@ -35,7 +33,9 @@ openzim-mcp --mode advanced /path/to/zim/files
 | Mode | Tool surface | When to use |
 |------|--------------|-------------|
 | `simple` (default) | 1 tool: `zim_query` (NL intent router) | small/local LLMs, MCP hosts that struggle with large tool catalogs |
-| `advanced` | 21 specialized tools (see [API Reference](API-Reference)) | hosts that handle a large tool surface, scripting, fine-grained control |
+| `advanced` | 8 tools: `zim_query`, `zim_search`, `zim_get`, `zim_get_section`, `zim_browse`, `zim_metadata`, `zim_links`, `zim_health` (see [API Reference](API-Reference)) | hosts that handle a richer tool surface, scripting, fine-grained control |
+
+**v2.0.0 ships the 8-tool advanced surface** — collapsed from the prior 22-tool v1 surface (Phase F). Advanced-mode wire footprint dropped from ~36KB to ~23.5KB, clearing the [MCP Tax](https://www.mmntm.net/articles/mcp-context-tax) pain band (25–50KB schema) for small-model dispatch. See the [v1 → v2 migration table](https://github.com/cameronrye/openzim-mcp/blob/main/CHANGELOG.md#migrating-from-v1x--v2-beta) if you're upgrading.
 
 ## Transport
 
@@ -95,7 +95,7 @@ export OPENZIM_MCP_CACHE__PERSISTENCE_PATH="$HOME/.cache/openzim-mcp"  # default
 | `cache.persistence_enabled` | `false` | bool |
 | `cache.persistence_path` | `~/.cache/openzim-mcp` | normalized to absolute path; falls in a predictable location even when CWD is unpredictable (containers, systemd) |
 
-Cache stats surface inside `get_server_health` under `cache_performance` — there are no explicit `warm_cache`/`cache_stats`/`cache_clear` tools (removed in v1.0; restart the server to flush).
+Cache stats surface inside `zim_health` under `.health.cache_performance` — there are no explicit `warm_cache`/`cache_stats`/`cache_clear` tools (restart the server to flush).
 
 > **Persistence note:** when `persistence_enabled=true`, `cache.set()` validates that the value is JSON-serializable at write time and raises `OpenZimMcpValidationError` if not (no silent `str()` coercion). Internal callers always pass JSON-safe values (strings, dicts, lists, numbers, bools), so this only matters if you've patched in a custom caller that stashes a `Path`, `datetime`, or other non-JSON object. Pure in-memory caches (persistence off) still accept arbitrary Python objects.
 
@@ -107,7 +107,7 @@ export OPENZIM_MCP_CONTENT__SNIPPET_LENGTH=1000         # default 1000, min 100
 export OPENZIM_MCP_CONTENT__DEFAULT_SEARCH_LIMIT=10     # default 10, range 1-100
 ```
 
-`get_zim_entry` requires `max_content_length >= 100` (lower values are rejected with a parameter-validation error).
+`zim_get(entry_path=...)` requires `max_content_length >= 100` (lower values are rejected with a `ToolErrorPayload`).
 
 ## Logging
 
@@ -130,16 +130,24 @@ export OPENZIM_MCP_RATE_LIMIT__BURST_SIZE=20               # default 20, max 100
 export OPENZIM_MCP_RATE_LIMIT__PER_OPERATION_LIMITS='{"search": {"requests_per_second": 4, "burst_size": 8}}'
 ```
 
-Per-operation cost defaults (from `defaults.RATE_LIMIT_COSTS`):
+Per-internal-operation cost defaults (from `defaults.RATE_LIMIT_COSTS`). The v2 tools dispatch internally — a single `zim_get` call resolves to one of `get_entry` / `get_zim_entries` / `get_binary_entry` / `get_structure` depending on parameters:
 
-| Operation | Cost |
-|-----------|------|
-| `search`, `search_with_filters`, `find_entry_by_title`, `get_related_articles` | 2 |
-| `get_binary_entry` | 3 |
-| `get_entry`, `get_zim_entries`, `browse_namespace`, `get_metadata`, `get_structure`, `suggestions` | 1 |
-| (default) | 1 |
+| Internal operation | Cost | Reached via |
+|--------------------|------|-------------|
+| `search`, `search_with_filters`, `find_entry_by_title` | 2 | `zim_search(mode="fulltext"|"title")` |
+| `get_binary_entry` | 3 | `zim_get(binary=True)` |
+| `get_related_articles` | 2 | `zim_links(direction="related")` |
+| `get_entry`, `get_zim_entries`, `get_structure` | 1 | `zim_get(entry_path=...)`, `zim_get(entry_paths=[...])`, `zim_get(view="structure"|"toc"|"summary")` |
+| `browse_namespace`, `get_metadata`, `suggestions` | 1 | `zim_browse`, `zim_metadata`, `zim_search(mode="suggest")` |
+| (default) | 1 | `zim_health`, `zim_get_section`, `zim_query` per-intent |
 
-`get_zim_entries` charges per-entry cost so a batch of 50 doesn't trivially bypass per-second limits.
+`zim_get(entry_paths=[...])` charges per-entry cost (`get_zim_entries` × N) so a batch of 50 doesn't trivially bypass per-second limits.
+
+Per-operation overrides accept the **internal-operation** keys above (not the v2 tool names). For example, to throttle binary fetches:
+
+```bash
+export OPENZIM_MCP_RATE_LIMIT__PER_OPERATION_LIMITS='{"get_binary_entry": {"requests_per_second": 1, "burst_size": 2}}'
+```
 
 ## Server identity
 
@@ -243,18 +251,17 @@ openzim-mcp ~/zim-files
 There is no offline `--validate` flag. Two options:
 
 1. **Start the server with stdio.** Bad config raises `OpenZimMcpConfigurationError` immediately. The error message names the offending field.
-2. **Call `get_server_configuration` from your MCP client.** Returns the resolved configuration (with `server_pid` redacted) plus a `diagnostics` block listing warnings and recommendations.
+2. **Call `zim_health` from your MCP client.** Returns combined health + resolved configuration + loaded archives. (In v1 this was three separate tools; v2.0.0 consolidates them into one.)
 
 ```text
-"Show the current server configuration"
+"Show the current server health and configuration"
 ```
 
-The response includes:
+The response includes (abbreviated):
 
-- `configuration` — resolved values (no secrets)
-- `diagnostics.validation_status` — `valid` / `warnings` / `errors`
-- `diagnostics.warnings` — soft issues (e.g. cache size unusually small)
-- `diagnostics.recommendations` — tuning suggestions
+- `.health` — server status, uptime, cache performance, health checks, warnings, recommendations
+- `.configuration` — resolved values (no secrets; `server_pid` redacted)
+- `.loaded_archives` — list of every ZIM file in the allowed directories
 
 ## Setting environment variables
 
@@ -284,14 +291,14 @@ ExecStart=/usr/local/bin/openzim-mcp /srv/zim
 
 **Docker:** see [HTTP and Docker Deployment](HTTP-and-Docker-Deployment).
 
-## Removed in v1.0
+## Stale env vars (not in code)
 
-The following env-var namespaces appeared in pre-1.0 documentation and **do not exist** in the codebase. If something tells you to set them, the source is stale:
+The following env-var namespaces appeared in pre-1.0 / early-v2 documentation and **do not exist** in the v2.0.0 codebase. If a tool or example tells you to set them, the source is stale:
 
 - `OPENZIM_MCP_INSTANCE__*` — multi-instance conflict tracking was removed entirely.
 - `OPENZIM_MCP_SECURITY__*` — there is no `SecurityConfig`. Path validation, input sanitization, and limits are all controlled by the values listed above.
 - `OPENZIM_MCP_SMART_RETRIEVAL__*` — smart retrieval shares the global cache; there are no dedicated knobs.
-- `OPENZIM_MCP_METRICS__*` and `OPENZIM_MCP_MONITORING__*` — no first-party metrics endpoint; use `/healthz`, `/readyz`, and `get_server_health` instead.
+- `OPENZIM_MCP_METRICS__*` and `OPENZIM_MCP_MONITORING__*` — no first-party metrics endpoint; use `/healthz`, `/readyz`, and `zim_health` instead.
 - `OPENZIM_MCP_SERVER__MAX_CONCURRENT`, `OPENZIM_MCP_SERVER__REQUEST_TIMEOUT`, `OPENZIM_MCP_SERVER_DESCRIPTION`, `OPENZIM_MCP_SERVER__ENABLE_MONITORING` — never existed.
 - `OPENZIM_MCP_CONTENT__CONVERT_HTML`, `OPENZIM_MCP_CONTENT__PRESERVE_FORMATTING` — content processing is unconditional.
 - `OPENZIM_MCP_LOGGING__JSON`, `OPENZIM_MCP_LOGGING__SECURITY_EVENTS` — only `level` and `format` are configurable.
