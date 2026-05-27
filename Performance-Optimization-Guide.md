@@ -1,5 +1,7 @@
 # Performance Optimization Guide
 
+> **⚠️ Pending v2.0.0 review.** This page was last refreshed for v1.0 and may reference the legacy 22-tool advanced surface (e.g. `search_zim_file`, `get_zim_entry`, `browse_namespace`). v2.0.0 consolidated this to 8 tools — `zim_query`, `zim_search`, `zim_get`, `zim_get_section`, `zim_browse`, `zim_metadata`, `zim_links`, `zim_health`. For current canonical content see the [API Reference](API-Reference) and the [v1 → v2 migration table](https://github.com/cameronrye/openzim-mcp/blob/main/CHANGELOG.md#migrating-from-v1x--v2-beta). Page-specific v2 rewrite is a tracked follow-up.
+
 Cache tuning, rate limiting, batching, and request-pattern guidance for OpenZIM MCP.
 
 ## Where time goes

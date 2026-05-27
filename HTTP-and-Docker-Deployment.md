@@ -1,5 +1,7 @@
 # HTTP and Docker Deployment
 
+> **⚠️ Pending v2.0.0 review.** This page was last refreshed for v1.0 and uses `:1.0.0` docker image tags in examples. For v2.0.0 deployments use `ghcr.io/cameronrye/openzim-mcp:2.0.0` (or `:latest`). The HTTP transport, bearer-token auth, CORS allow-list, health probes (`/healthz`, `/readyz`), and image entrypoint are unchanged. For the current docker-compose reference see [docs/deployment.md in the repo](https://github.com/cameronrye/openzim-mcp/blob/main/docs/deployment.md). For the v1 → v2 tool-surface change see the [API Reference](API-Reference) and the [migration table](https://github.com/cameronrye/openzim-mcp/blob/main/CHANGELOG.md#migrating-from-v1x--v2-beta).
+
 How to run OpenZIM MCP as a long-running networked service. Covers the streamable HTTP transport, the published Docker image, and operational concerns (TLS, reverse proxy, health probes, systemd).
 
 > **Source of truth:** [openzim_mcp/http_app.py](https://github.com/cameronrye/openzim-mcp/blob/main/openzim_mcp/http_app.py) and [Dockerfile](https://github.com/cameronrye/openzim-mcp/blob/main/Dockerfile).

@@ -1,5 +1,7 @@
 # Resources, Prompts, and Subscriptions
 
+> **⚠️ Pending v2.0.0 review.** This page was last refreshed for v1.0. The 3 MCP resources (`zim://files`, `zim://{name}`, `zim://{name}/entry/{path}`) and 3 slash-command prompts (`/research`, `/summarize`, `/explore`) are unchanged in v2.0.0, but their internal workflow uses the v2 8-tool surface (e.g. `/research` now uses `zim_search(cross_file=True)` + `zim_get(view="summary")`). For current canonical tool reference see the [API Reference](API-Reference) and the [v1 → v2 migration table](https://github.com/cameronrye/openzim-mcp/blob/main/CHANGELOG.md#migrating-from-v1x--v2-beta).
+
 OpenZIM MCP exposes three MCP "resources", three slash-command "prompts", and a polling-based subscription system for live update notifications. This page is the canonical reference for each.
 
 > **Source of truth:** [openzim_mcp/tools/resource_tools.py](https://github.com/cameronrye/openzim-mcp/blob/main/openzim_mcp/tools/resource_tools.py), [openzim_mcp/tools/prompts.py](https://github.com/cameronrye/openzim-mcp/blob/main/openzim_mcp/tools/prompts.py), [openzim_mcp/subscriptions.py](https://github.com/cameronrye/openzim-mcp/blob/main/openzim_mcp/subscriptions.py).

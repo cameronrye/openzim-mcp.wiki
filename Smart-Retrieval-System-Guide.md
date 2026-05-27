@@ -1,5 +1,7 @@
 # Smart Retrieval System Guide
 
+> **⚠️ Pending v2.0.0 review.** This page was last refreshed for v1.0 and may reference the legacy 22-tool advanced surface (e.g. `get_zim_entry`, `find_entry_by_title`). v2.0.0 consolidated this to 8 tools — the smart-retrieval fallback now lives inside `zim_get(entry_path=...)` (single-entry mode) and uses `zim_search(mode="title")` as its title-lookup fallback. The underlying resolution algorithm is unchanged. For current canonical tool reference see the [API Reference](API-Reference) and the [v1 → v2 migration table](https://github.com/cameronrye/openzim-mcp/blob/main/CHANGELOG.md#migrating-from-v1x--v2-beta).
+
 How OpenZIM MCP resolves entry paths when direct access fails — and how to debug it when it doesn't.
 
 > **Source of truth:** [openzim_mcp/zim/content.py](https://github.com/cameronrye/openzim-mcp/blob/main/openzim_mcp/zim/content.py) (`_get_entry_content`) and [openzim_mcp/zim/search.py](https://github.com/cameronrye/openzim-mcp/blob/main/openzim_mcp/zim/search.py) (`_extract_search_terms_from_path`, `_find_entry_by_search`).

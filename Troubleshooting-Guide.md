@@ -1,5 +1,7 @@
 # Troubleshooting Guide
 
+> **⚠️ Pending v2.0.0 review.** This page was last refreshed for v1.0 and may reference the legacy 22-tool advanced surface (e.g. `search_zim_file`, `get_zim_entry`, `browse_namespace`). v2.0.0 consolidated this to 8 tools — `zim_query`, `zim_search`, `zim_get`, `zim_get_section`, `zim_browse`, `zim_metadata`, `zim_links`, `zim_health`. Most failure modes (HTTP transport, smart retrieval, subscriptions, rate limiting) are unchanged at the operational level. **Error responses changed shape**: v2 returns structured `ToolErrorPayload` dicts (`{status: "error", operation, message, hint?}`) instead of markdown error blocks. For current canonical tool reference see the [API Reference](API-Reference) and the [v1 → v2 migration table](https://github.com/cameronrye/openzim-mcp/blob/main/CHANGELOG.md#migrating-from-v1x--v2-beta).
+
 Common issues, error messages, and solutions for OpenZIM MCP.
 
 ## Quick Diagnostics

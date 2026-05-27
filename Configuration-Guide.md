@@ -1,6 +1,8 @@
 # Configuration Guide
 
-Every supported environment variable, CLI flag, and configuration field for OpenZIM MCP v1.0.0.
+> **⚠️ Pending v2.0.0 review.** This page was last refreshed for v1.0.0. Most configuration (env vars, CLI flags, cache settings, rate limiting, transport options) is unchanged in v2.0.0. v2 adds no new env vars — the `tool_mode` filter (`simple` vs `advanced`) and rate-limit cost mapping are both backward-compatible. For the v1 → v2 tool-surface change see the [API Reference](API-Reference) and the [v1 → v2 migration table](https://github.com/cameronrye/openzim-mcp/blob/main/CHANGELOG.md#migrating-from-v1x--v2-beta).
+
+Every supported environment variable, CLI flag, and configuration field for OpenZIM MCP.
 
 > **Source of truth:** [openzim_mcp/config.py](https://github.com/cameronrye/openzim-mcp/blob/main/openzim_mcp/config.py) and [openzim_mcp/defaults.py](https://github.com/cameronrye/openzim-mcp/blob/main/openzim_mcp/defaults.py). If this page disagrees with code, code wins — please file an issue.
 
